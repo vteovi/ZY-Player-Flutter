@@ -3,7 +3,7 @@
 由 [ZY-Player-APP](https://github.com/Hunlongyu/ZY-Player-APP)（uni-app / Vue）重写的 Flutter 版本，
 功能与数据结构与原版一一对应，同时把数据存储、网络层、播放器等全部换成 Flutter 生态的实现。
 
-- 版本：1.54.1+262（Android：`pubspec.yaml` 与 `android/local.properties` 两处需同步；设置页显示的版本号由系统读取已安装包，无需手改）
+- 版本：1.55.0+263（Android：`pubspec.yaml` 与 `android/local.properties` 两处需同步；设置页显示的版本号由系统读取已安装包，无需手改）
 - 包名：`com.zy.player`
 - 支持平台：Android / iOS（Web 骨架同样生成，但视频播放以移动端为主）
 - 许可证：[GPL-3.0](LICENSE)（GNU General Public License v3.0）
@@ -26,7 +26,7 @@
 | --- | --- |
 | `utils/database.js` | `lib/services/zy_database.dart`（SharedPreferences，键名规则 `ZY-{db}-DB` / `{db}-{key}` 完全保持） |
 | `utils/request.js` | `lib/services/http_service.dart`（xml 源用 `xml` 包，json 源走 maccms 字段映射） |
-| `utils/initSite.json` | `assets/data/init_site.json`（72 个内置源原样保留） |
+| `utils/initSite.json` | 已删除（1.55.0 起不再内置视频源，改为首次使用时自行导入） |
 | `utils/initSetting.json` | `assets/data/init_setting.json` |
 | `pages/film/film.vue` | `lib/pages/film_page.dart` |
 | `pages/detail/detail.vue` | `lib/pages/detail_page.dart` |
@@ -51,7 +51,7 @@ lib/
   providers/app_state.dart  全局状态（视频源 / 收藏 / 历史 / 配置）
   pages/                    首页、详情、播放、收藏、历史、源管理、我
   widgets/                  卡片、空态、加载遮罩、底部选择器
-assets/data/                内置视频源与默认配置
+assets/data/                默认配置（视频源不再内置，由用户自行导入）
 tools/gen_scaffold.py       从 Flutter SDK 模板生成 android/ios/web 骨架的脚本
 ```
 
@@ -66,6 +66,9 @@ flutter build ios --release      # 打 iOS 包（需 macOS + Xcode）
 ```
 
 环境：Flutter 3.32.6 / Dart 3.8.1。
+
+> 首次打开 App 是**空源**状态（不再内置任何采集接口）。点首页的「去添加视频源」
+> 进源管理，粘一个 maccms 接口地址、或导入 TVBox / ZYFun 配置即可开始使用。
 
 ### Windows 桌面版怎么出
 
