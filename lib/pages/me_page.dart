@@ -92,7 +92,7 @@ class MePage extends StatelessWidget {
       builder: (context) => AlertDialog(
         title: const Text('重置软件'),
         content: const Text(
-            '重置软件会清空：收藏夹数据，历史记录，导入的视频源等。恢复默认设置，以及默认的视频源。'),
+            '重置软件会清空：收藏夹数据，历史记录，导入的视频源等。恢复默认设置；App 不再内置视频源，重置后需要自己重新导入。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),

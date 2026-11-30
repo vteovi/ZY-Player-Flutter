@@ -17,6 +17,7 @@ import '../widgets/video_grid.dart';
 import '../widgets/view_mode_picker.dart';
 import 'detail_page.dart';
 import 'search_page.dart';
+import 'site_page.dart';
 
 /// 首页右下角悬浮搜索按钮的直径，以及它需要的额外底部留白。
 ///
@@ -231,10 +232,18 @@ class FilmPageState extends State<FilmPage>
   /// [reloadIfNeeded] 内部按源签名比对，签名不变（如只加载了收藏/历史）不会重复拉取。
   void _onAppStateChanged() {
     if (!mounted) return;
+    final state = context.read<AppState>();
     if (_usingSnapshot) {
+      if (state.activeSites.isEmpty) {
+        // bootstrap 还没跑完：先留着快照，别把首屏内容提前抹掉
+        if (!state.ready) return;
+        // 数据就绪了却一个可用源都没有（用户把源删光 / 全停用）：
+        // 快照里那份片单已经作废，退回空态引导用户去导入。
+        _usingSnapshot = false;
+        unawaited(reload());
+        return;
+      }
       // 快照 → 真实源列表的交接：只换站点对象，不铺骨架屏
-      final state = context.read<AppState>();
-      if (state.activeSites.isEmpty) return;
       _usingSnapshot = false;
       unawaited(_adoptRealSites(state));
       return;
@@ -481,7 +490,12 @@ class FilmPageState extends State<FilmPage>
 
   Future<void> _pickSite() async {
     final sites = context.read<AppState>().activeSites;
-    if (sites.isEmpty) return;
+    // 没有可用源时别静默忽略：直接把人送到源管理，那里才是能解决问题的地方
+    // （1.55.0 起不再内置源，全新安装进来第一眼就是这个空态）。
+    if (sites.isEmpty) {
+      await _openSiteManager();
+      return;
+    }
     final picked = await showPicker<Site>(
       context: context,
       title: '选择视频源',
@@ -498,6 +512,18 @@ class FilmPageState extends State<FilmPage>
     });
     await _loadClasses();
     if (mounted) setState(() => _loading = false);
+  }
+
+  /// 进「源管理」导入 / 添加视频源，回来后重新载入首页。
+  ///
+  /// 1.55.0 起 App 不再内置视频源，全新安装首页就是空的 —— 空态按钮和顶栏
+  /// 站点按钮都落到这里，别让用户卡在一个只能看的提示上。
+  Future<void> _openSiteManager() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const SitePage()),
+    );
+    if (!mounted) return;
+    await reload();
   }
 
   Future<void> _openSearch() async {
@@ -850,9 +876,16 @@ class FilmPageState extends State<FilmPage>
   /// 分类内容区：左右滑动切换分栏
   Widget _buildCategoryTabs() {
     if (_site == null) {
-      return const EmptyHint(
-        message: '暂无可用视频源\n请到「设置 - 视频源管理」中启用或导入视频源',
+      // 空源是**正常**的初始状态（App 不再预置任何采集站），所以这里不摆
+      // 「出错了」的脸，而是一条能直接走下去的路：按钮进源管理导入配置。
+      final hasSites = context.read<AppState>().sites.isNotEmpty;
+      return EmptyHint(
+        message: hasSites
+            ? '视频源都已停用\n请到「视频源管理」中启用，或导入新的接口'
+            : '还没有视频源\n导入一个采集接口就能开始找片',
         icon: Icons.video_library_outlined,
+        actionText: hasSites ? '去启用视频源' : '去添加视频源',
+        onAction: _openSiteManager,
       );
     }
     // 换源 / 拉分类期间铺骨架屏（形状与真实网格一致），

@@ -34,10 +34,10 @@ class AppState extends ChangeNotifier {
 
   /// 应用启动：初始化数据库 + 载入全部数据
   Future<void> bootstrap() async {
-    await ZyDatabase.instance.initDb(
-      DbNames.site,
-      defaults: _defaultSiteData,
-    );
+    // 1.55.0 起**不再内置视频源**：`assets/data/init_site.json` 已删除，
+    // site 库不再做「空库时种一批默认源」这一步 —— 全新安装、重置软件、
+    // 手动删空都是真正的空源，由用户自己导入配置或手动添加接口。
+    // 附带修掉的老问题：以前把源删光后重启，内置源又会被种回来。
     await ZyDatabase.instance.initDb(
       DbNames.setting,
       defaults: _defaultSettingData,
@@ -60,19 +60,9 @@ class AppState extends ChangeNotifier {
 
   // --------------------------------------------------------------------------
   // 默认数据（来自 assets）
+  //
+  // 只有「默认设置」还有内置数据；视频源从 1.55.0 起不再预置。
   // --------------------------------------------------------------------------
-
-  Future<List<Map<String, dynamic>>> _defaultSiteData() async {
-    final raw = await rootBundle.loadString(AppConstants.defaultSiteAsset);
-    final decoded = jsonDecode(raw);
-    if (decoded is List) {
-      return decoded
-          .whereType<Map>()
-          .map((e) => Map<String, dynamic>.from(e))
-          .toList();
-    }
-    return <Map<String, dynamic>>[];
-  }
 
   Future<List<Map<String, dynamic>>> _defaultSettingData() async {
     final raw = await rootBundle.loadString(AppConstants.defaultSettingAsset);
@@ -711,10 +701,9 @@ class AppState extends ChangeNotifier {
   // 重置
   // --------------------------------------------------------------------------
 
-  /// 重置软件：清空全部数据并恢复默认源与默认设置
+  /// 重置软件：清空全部数据，恢复默认设置（视频源清空，不再种内置源）
   Future<void> resetApp() async {
     await ZyDatabase.instance.clearDB();
-    await ZyDatabase.instance.reset(DbNames.site, defaults: _defaultSiteData);
     await ZyDatabase.instance.reset(DbNames.setting, defaults: _defaultSettingData);
     await refresh();
   }
