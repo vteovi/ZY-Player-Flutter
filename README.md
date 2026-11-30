@@ -3,9 +3,10 @@
 由 [ZY-Player-APP](https://github.com/Hunlongyu/ZY-Player-APP)（uni-app / Vue）重写的 Flutter 版本，
 功能与数据结构与原版一一对应，同时把数据存储、网络层、播放器等全部换成 Flutter 生态的实现。
 
-- 版本：1.20.0+200（Android：`pubspec.yaml` 与 `android/local.properties` 两处需同步；设置页显示的版本号由系统读取已安装包，无需手改）
+- 版本：1.54.1+262（Android：`pubspec.yaml` 与 `android/local.properties` 两处需同步；设置页显示的版本号由系统读取已安装包，无需手改）
 - 包名：`com.zy.player`
 - 支持平台：Android / iOS（Web 骨架同样生成，但视频播放以移动端为主）
+- 许可证：[GPL-3.0](LICENSE)（GNU General Public License v3.0）
 
 ## 功能
 
@@ -254,3 +255,61 @@ Android 不需要额外权限；iOS 需要本地网络权限（已配置 `NSLoca
 
 代码已在同环境下用 analyzer 做过全量静态检查（18 个 Dart 文件，0 error / 0 warning），
 但**尚未在真机或模拟器上运行过**，首次 `flutter run` 时请留意控制台输出。
+
+## 许可证
+
+本项目以 **GNU General Public License v3.0（GPL-3.0）** 发布，
+完整协议文本见仓库根目录的 [LICENSE](LICENSE)。
+
+```
+ZY Player Flutter
+Copyright (C) 2026 vteovi
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+```
+
+注意事项：
+
+- 分发本项目的二进制（包括自行编译的 APK）时，必须一并提供或书面指明获取完整源代码的方式；
+  修改后的版本同样要以 GPL-3.0 发布，并保留版权与许可声明。
+- 若在 GPL-3.0 下分发，需附上本项目的源代码获取地址：
+  <https://github.com/vteovi/ZY-Player-Flutter>
+- `third_party/video_player_android/` 是从 `video_player_android` 复制并打过补丁的插件，
+  保留其原始的 BSD-3-Clause 许可（见该目录下的 `LICENSE`），与 GPL-3.0 兼容。
+- 本项目仅提供播放器客户端，不内置、不托管任何影视资源；视频内容来自用户自行导入的采集站接口，
+  内容版权与合规责任由使用者自行承担。
+- 原项目 [ZY-Player-APP](https://github.com/cuiocean/ZY-Player-APP) 采用 MIT 许可，
+  本项目是在其思路与数据结构基础上的独立重写，与原仓库无隶属关系。作为衍生作品以 GPL-3.0 发布时，
+  保留其原始版权与许可声明如下：
+
+```
+MIT License
+
+Copyright (c) 2020 Hunlongyu
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
