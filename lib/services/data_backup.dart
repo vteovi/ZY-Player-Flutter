@@ -8,6 +8,20 @@ import 'package:path_provider/path_provider.dart';
 import '../utils/file_pick.dart';
 import 'zy_database.dart';
 
+/// 恢复过程中的阶段与进度，供进度弹窗渲染。
+///
+/// [total] 为 0 表示当前阶段没法算总数（读文件 / 解析），进度条走不确定态。
+class RestoreProgress {
+  final String stage;
+  final int done;
+  final int total;
+
+  const RestoreProgress(this.stage, this.done, this.total);
+
+  bool get determinate => total > 0;
+  double? get value => total > 0 ? done / total : null;
+}
+
 /// 备份 / 恢复结果。
 class BackupResult {
   final bool ok;
@@ -156,7 +170,20 @@ class DataBackup {
   }
 
   /// 从备份文件恢复。覆盖式回写各命名空间，调用方需随后刷新内存状态。
-  static Future<BackupResult> restore() async {
+  ///
+  /// [onProgress] 会在「读文件 → 解析 → 逐条写入」每个阶段被调用：
+  /// 恢复是**覆盖写 + 一条一条落盘**，几十上百条时 Windows 端会明显耗时，
+  /// 没有进度用户只会看到一个点了没反应的界面（以前就是这样）。
+  static Future<BackupResult> restore({
+    void Function(RestoreProgress)? onProgress,
+  }) async {
+    void report(String stage, int done, int total) {
+      onProgress?.call(RestoreProgress(stage, done, total));
+    }
+
+    // 选文件期间弹窗就在背后等着，先给一句「在选择」而不是「在读取」——
+    // 那会儿其实还没开始读。
+    report('请选择要恢复的备份文件', 0, 0);
     FilePickerResult? picked;
     try {
       // 扩展名过滤走 FilePick：老系统 MIME 表不认 json 时会自动退回不过滤的选择器。
@@ -169,6 +196,7 @@ class DataBackup {
     }
     final file = picked.files.single;
 
+    report('正在读取备份文件', 0, 0);
     // 优先用选择器直接返回的字节（老系统拿不到可用磁盘路径时更稳），
     // 没有字节再退回按路径读文件。
     String content;
@@ -185,6 +213,7 @@ class DataBackup {
       return BackupResult(ok: false, message: '读取文件失败：${_localized(e)}');
     }
 
+    report('正在解析备份文件', 0, 0);
     Map<String, dynamic> payload;
     try {
       final decoded = jsonDecode(content);
@@ -201,8 +230,18 @@ class DataBackup {
       return const BackupResult(ok: false, message: '备份文件缺少数据段');
     }
 
+    // 先把要写的总条数算出来，进度条才有分母（写入前不要边算边写）
+    var totalItems = 0;
+    for (final ns in _namespaces) {
+      final list = data[ns];
+      if (list is List) totalItems += list.length;
+    }
+    report('正在恢复数据', 0, totalItems);
+
     try {
       final db = ZyDatabase.instance;
+      var written = 0;
+      var lastYield = DateTime.now();
       for (final ns in _namespaces) {
         final list = data[ns];
         if (list is! List) continue; // 缺省命名空间跳过，保持兼容
@@ -210,12 +249,22 @@ class DataBackup {
         for (final item in list) {
           if (item is Map) {
             await db.put(ns, Map<String, dynamic>.from(item));
+            written++;
+            report('正在恢复数据', written, totalItems);
+            // 每条都写盘（Windows 上是整份偏好同步写），隔一阵让出事件循环，
+            // 否则进度条会一直停在原地、界面像卡死
+            final now = DateTime.now();
+            if (now.difference(lastYield).inMilliseconds >= 40) {
+              lastYield = now;
+              await Future<void>.delayed(const Duration(milliseconds: 1));
+            }
           }
         }
       }
     } catch (e) {
       return BackupResult(ok: false, message: '写入数据失败：${_localized(e)}');
     }
+    report('正在恢复数据', totalItems, totalItems);
     return const BackupResult(ok: true, message: '恢复成功');
   }
 

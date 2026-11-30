@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -9,6 +10,7 @@ import 'package:provider/provider.dart';
 import '../models/site.dart';
 import '../providers/app_state.dart';
 import '../services/http_service.dart';
+import '../services/site_check.dart';
 import '../services/site_export.dart';
 import '../utils/app_colors.dart';
 import '../utils/file_pick.dart';
@@ -37,18 +39,20 @@ class _SitePageState extends State<SitePage> {
   bool _showImport = false;
   bool _importing = false;
 
-  /// key -> 最近一次检测结果。
-  ///
-  /// **只放内存、不落库** —— 源的可用性有时效，把上次的结论存下来
-  /// 反而会误导（明明已经死了却显示"可用"）。重进页面即清空。
-  final Map<String, SiteCheckResult> _results = <String, SiteCheckResult>{};
+  /// 检测跑在 [SiteCheckService]（进程内单例）里，页面只做订阅 + 渲染：
+  /// 用户返回首页 / 切 Tab 把本页 dispose 掉，检测照样跑完；
+  /// 结论在每轮批量检测结束时落盘，下次进来源管理直接能看。
+  final SiteCheckService _check = SiteCheckService.instance;
 
-  /// 正在检测中的源（单个检测与"检测全部"共用，条目上转小圈用）
-  final Set<String> _busy = <String>{};
+  Map<String, SiteCheckResult> get _results => _check.results;
+  Set<String> get _busy => _check.busy;
+  bool get _batchRunning => _check.running;
+  int get _done => _check.done;
+  int get _total => _check.total;
 
-  bool _batchRunning = false;
-  int _done = 0;
-  int _total = 0;
+  /// 上一帧是否在检测中：用来在「刚跑完」那一刻补一次提示。
+  /// 进页面时检测正在进行 → 置 true，跑完时（哪怕中途离开过）也会提示一次。
+  bool _wasRunning = false;
 
   /// 批量删源（清除死站 / 清空所有源）进行中。
   ///
@@ -64,7 +68,31 @@ class _SitePageState extends State<SitePage> {
       ValueNotifier<_ClearProgress>(const _ClearProgress());
 
   @override
+  void initState() {
+    super.initState();
+    _wasRunning = _check.running;
+    _check.addListener(_onCheckChanged);
+    // 读回上次会话落盘的检测结论：一进页面就能看到上次的结果
+    unawaited(_check.ensureLoaded());
+  }
+
+  /// 检测状态变化（进度 / 单条结论 / 跑完）
+  void _onCheckChanged() {
+    if (!mounted) return;
+    final nowRunning = _check.running;
+    final justFinished = _wasRunning && !nowRunning;
+    _wasRunning = nowRunning;
+    setState(() {});
+    // 跑完那一刻补一次处置说明（自动停用 / 启用）。中途离开过页面也算 ——
+    // 回来时结果已经落盘，顺手告诉用户刚才动了什么。
+    if (justFinished && _check.lastSummary.isNotEmpty) {
+      showToast(context, _check.lastSummary);
+    }
+  }
+
+  @override
   void dispose() {
+    _check.removeListener(_onCheckChanged);
     _urlController.dispose();
     _clearProgress.dispose();
     super.dispose();
@@ -380,179 +408,25 @@ class _SitePageState extends State<SitePage> {
   // 可用性检测
   // ---------------------------------------------------------------------------
 
-  /// 检测单个源
-  Future<void> _checkOne(Site site) async {
+  /// 检测单个源。
+  ///
+  /// 检测本身在 [SiteCheckService] 里跑（单例），这里只管发起 —— 页面被
+  /// dispose 也不会把请求掐断，结论照样落盘。
+  void _checkOne(Site site) {
     if (_busy.contains(site.key)) return;
-    setState(() => _busy.add(site.key));
-    final result = await HttpService.instance.checkSite(site);
-    if (!mounted) return;
-    // 检测期间源可能被删了（清除死站 / 清空所有源）—— 过期结果直接丢掉
-    if (context.read<AppState>().siteOf(site.key) == null) {
-      setState(() => _busy.remove(site.key));
-      return;
-    }
-    setState(() {
-      _busy.remove(site.key);
-      _results[site.key] = result;
-    });
-  }
-
-  /// 单次批量检测的并发请求数。
-  ///
-  /// 实测 11 个内置源（`?ac=list`、浏览器 UA）：单请求中位 1.4 秒、最慢 3.4 秒，
-  /// 串行要 18.6 秒；并发 4 约 12 秒，**并发 8 稳定在 4 秒上下**。再往上
-  /// （几十路）反而变慢 —— 目标站的限流和本机带宽都会拖后腿，8 是甜点。
-  static const int _checkConcurrency = 8;
-
-  /// 去重键：同一个接口（协议 + 域名 + 路径）只检测一次。
-  ///
-  /// 第三方配置里很常见「一个 api.php 派生出十几个源」（只差分类参数），
-  /// 逐个请求纯属重复；查询串不参与键，因为检测只关心可达性。
-  static String _probeKey(Site site) {
-    final api = site.api.trim();
-    if (api.isEmpty) return 'empty:${site.key}';
-    try {
-      final uri = Uri.parse(api);
-      if (uri.host.isNotEmpty) {
-        return '${uri.scheme}://${uri.host}${uri.path}';
-      }
-    } catch (_) {
-      // 解析不了就退回原串，至少完全相同的地址还能合并
-    }
-    return 'raw:$api';
+    unawaited(_check.checkOne(context.read<AppState>(), site));
   }
 
   /// 检测全部源。
   ///
-  /// 两条提速主线：**并发**（8 路）与**按接口归组**（同一域名只测一次）。
-  /// 不做全量并发：几十个请求同时打，既会被目标站限流，也会让进度条
-  /// 半天不动一下。
-  Future<void> _checkAll() async {
-    final list = context.read<AppState>().sites;
-    if (list.isEmpty || _batchRunning) return;
-    setState(() {
-      _batchRunning = true;
-      _done = 0;
-      _total = list.length;
-      _results.clear();
-    });
-    // 归组：同接口的源共用一个检测结论（一批配置里常常几十个源只有几个接口）
-    final groups = <String, List<Site>>{};
-    for (final s in list) {
-      groups.putIfAbsent(_probeKey(s), () => <Site>[]).add(s);
-    }
-    final tasks = groups.values.toList();
-
-    var next = 0;
-    Future<void> worker() async {
-      while (true) {
-        if (!mounted) return;
-        // next++ 在 await 之前同步完成，多 worker 之间不会拿到同一个下标
-        if (next >= tasks.length) return;
-        final group = tasks[next++];
-        setState(() {
-          for (final s in group) {
-            _busy.add(s.key);
-          }
-        });
-        SiteCheckResult result;
-        try {
-          result = await HttpService.instance.checkSite(group.first);
-        } catch (e) {
-          // 检测自身出错只影响这一组，不能让它把整个批量打断
-          result = SiteCheckResult(
-            SiteHealth.fail,
-            HttpService.describeRequestError(e),
-            0,
-          );
-        }
-        if (!mounted) return;
-        final appState = context.read<AppState>();
-        setState(() {
-          for (final s in group) {
-            _busy.remove(s.key);
-            // 源已被删（清除死站 / 清空所有源）就不写结果，只推进进度
-            if (appState.siteOf(s.key) != null) {
-              _results[s.key] = result;
-            }
-          }
-          _done += group.length;
-        });
-      }
-    }
-
-    try {
-      final workers = tasks.length < _checkConcurrency
-          ? tasks.length
-          : _checkConcurrency;
-      await Future.wait(List<Future<void>>.generate(workers, (_) => worker()));
-    } finally {
-      // 进度条 / 按钮必须复位，否则一次异常就让整页卡在「检测中」
-      if (mounted) {
-        setState(() {
-          _batchRunning = false;
-          _busy.clear();
-        });
-      }
-    }
-    if (!mounted) return;
-
-    // 检测结束后统一整理启用状态（不在中途写库，避免并发整库读改写互相覆盖）：
-    //  - **彻底不可用（fail）**且当前启用的源 → 自动停用
-    //  - 可用（ok）且当前停用的源 → 自动启用
-    //
-    // 存疑（warn，"接口能连通但没返回片单"）**不动**：很多采集站的 `ac=list`
-    // 本来就只吐分类，judge 成 warn 的源往往还能正常播放，自动停用会把它们
-    // 从首页站点列表里悄悄拿掉 —— 用户看到的就是「检测一下源就少了」。
-    final appState = context.read<AppState>();
-    final toDisable = appState.sites
-        .where((s) =>
-            s.isActive &&
-            _results.containsKey(s.key) &&
-            _results[s.key]!.health == SiteHealth.fail)
-        .toList();
-    final toEnable = appState.sites
-        .where((s) =>
-            !s.isActive &&
-            _results.containsKey(s.key) &&
-            _results[s.key]!.ok)
-        .toList();
-    if (toDisable.isNotEmpty) {
-      await appState.setSitesActive(toDisable, false);
-      if (!mounted) return;
-    }
-    if (toEnable.isNotEmpty) {
-      await appState.setSitesActive(toEnable, true);
-      if (!mounted) return;
-    }
-
-    // 重排：可用源排到前面，不可用（warn/fail）排到后面，没检测的放最后。
-    final latest = context.read<AppState>();
-    final available = <Site>[];
-    final unavailable = <Site>[];
-    final undetected = <Site>[];
-    for (final s in latest.sites) {
-      final r = _results[s.key];
-      if (r == null) {
-        undetected.add(s);
-      } else if (r.ok || r.health == SiteHealth.warn) {
-        available.add(s);
-      } else {
-        unavailable.add(s);
-      }
-    }
-    await latest.reorderSites(<Site>[...available, ...unavailable, ...undetected]);
-    if (!mounted) return;
-
-    final parts = <String>[];
-    if (toDisable.isNotEmpty) parts.add('停用 ${toDisable.length} 个失效源');
-    if (toEnable.isNotEmpty) parts.add('启用 ${toEnable.length} 个可用源');
-    if (parts.isNotEmpty) {
-      showToast(
-        context,
-        '${parts.join('，')}，并将可用源排到前面',
-      );
-    }
+  /// **不 await**：批量检测在单例里跑，用户随时可以返回首页 / 切 Tab，
+  /// 甚至去播放影片，检测照样跑完；回到本页时进度条与结论都还在。
+  /// 进度与结论通过 [SiteCheckService] 的通知刷新，结束时自动落盘。
+  void _checkAll() {
+    final app = context.read<AppState>();
+    if (app.sites.isEmpty || _check.running) return;
+    // 工具栏的进度条由 service 的 running/done/total 驱动，这里不用 setState
+    unawaited(_check.checkAll(app));
   }
 
   /// 检测出的「死站」：健康度为 fail 的源，**不论当前是否启用**。
@@ -577,12 +451,11 @@ class _SitePageState extends State<SitePage> {
       MaterialPageRoute(builder: (_) => const DuplicatePage()),
     );
     if (!mounted || changed != true) return;
-    // 源已经删了，对应的检测结果和「检测中」标记一起丢掉，否则汇总数字会一直挂着
+    // 源已经删了，对应的检测结论和「检测中」标记一起丢掉，否则汇总数字会一直挂着
     final keys = context.read<AppState>().sites.map((s) => s.key).toSet();
-    setState(() {
-      _results.removeWhere((key, _) => !keys.contains(key));
-      _busy.removeWhere((key) => !keys.contains(key));
-    });
+    _check.forget(
+      _check.results.keys.where((k) => !keys.contains(k)).toList(),
+    );
   }
 
   /// 清除死站：把检测不可用的源从列表里删掉。
@@ -623,12 +496,8 @@ class _SitePageState extends State<SitePage> {
     if (!mounted) return;
     final removed = await _removeWithProgress(targets);
     if (!mounted) return;
-    // 源已经删了，对应的检测结果也要一起丢掉，否则汇总数字会一直挂着
-    setState(() {
-      for (final s in targets) {
-        _results.remove(s.key);
-      }
-    });
+    // 源已经删了，对应的检测结论也要一起丢掉，否则汇总数字会一直挂着
+    _check.forget(targets.map((s) => s.key));
     showToast(context, '已清除 $removed 个死站');
   }
 
@@ -696,11 +565,8 @@ class _SitePageState extends State<SitePage> {
     if (!mounted) return;
     final removed = await _removeWithProgress(sites);
     if (!mounted) return;
-    // 源都没了，检测结果自然作废（顺带丢掉可能的在飞行中的标记）
-    setState(() {
-      _results.clear();
-      _busy.clear();
-    });
+    // 源都没了，检测结论自然作废（顺带丢掉可能的在飞行中的标记）
+    _check.clearResults();
     showToast(context, '已清空 $removed 个视频源');
   }
 
@@ -991,7 +857,7 @@ class _SitePageState extends State<SitePage> {
             const SizedBox(height: 8),
             _twoColumn(actions[2], actions[3]),
           ],
-          if (_results.isNotEmpty) _buildSummary(),
+          if (_hasVisibleResults) _buildSummary(),
         ],
       ),
     );
@@ -1026,15 +892,47 @@ class _SitePageState extends State<SitePage> {
     );
   }
 
+  /// 当前源列表里是否有任何一条带检测结论
+  ///
+  /// 落盘结论是按 siteKey 存的，源被删 / 重装后可能整批对不上号 ——
+  /// 那种情况下不该显示一排「可用 0 / 存疑 0」的假汇总。
+  bool get _hasVisibleResults {
+    final sites = context.read<AppState>().sites;
+    for (final s in sites) {
+      if (_results.containsKey(s.key)) return true;
+    }
+    return false;
+  }
+
   /// 检测结果汇总（清理动作放在工具栏，这里只报数）
+  ///
+  /// 结论可能来自上一次会话（落盘读回来的），所以额外标一句「上次检测」，
+  /// 免得用户以为是刚才测的。
   Widget _buildSummary() {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final values = _results.values;
-    final ok = values.where((r) => r.health == SiteHealth.ok).length;
-    final warn = values.where((r) => r.health == SiteHealth.warn).length;
-    final fail = values.where((r) => r.health == SiteHealth.fail).length;
-    // 带上源总数：检测完对不上一眼就能看出来，不用自己去数列表
-    final total = context.read<AppState>().sites.length;
+    final sites = context.read<AppState>().sites;
+    var ok = 0;
+    var warn = 0;
+    var fail = 0;
+    var detected = 0;
+    for (final s in sites) {
+      final r = _results[s.key];
+      if (r == null) continue;
+      detected++;
+      switch (r.health) {
+        case SiteHealth.ok:
+          ok++;
+          break;
+        case SiteHealth.warn:
+          warn++;
+          break;
+        case SiteHealth.fail:
+          fail++;
+          break;
+      }
+    }
+    final total = sites.length;
+    final at = _check.checkedAt;
 
     return Padding(
       padding: const EdgeInsets.only(top: 10, bottom: 8),
@@ -1050,17 +948,38 @@ class _SitePageState extends State<SitePage> {
           _summaryChip(Icons.cancel_outlined, '不可用 $fail', AppColors.failDark,
               AppColors.failLight, isDark),
           Text(
-            values.length == total
+            detected == total
                 ? '已检测 $total 个源'
-                : '已检测 ${values.length} / 共 $total 个源',
+                : '已检测 $detected / 共 $total 个源',
             style: TextStyle(
               fontSize: 12,
               color: isDark ? AppColors.darkSubText : AppColors.lightSubText,
             ),
           ),
+          if (at != null && !_batchRunning)
+            Text(
+              '· ${_formatCheckedAt(at)}',
+              style: TextStyle(
+                fontSize: 12,
+                color: isDark ? AppColors.darkSubText : AppColors.lightSubText,
+              ),
+            ),
         ],
       ),
     );
+  }
+
+  /// 「上次检测 12-01 00:32」：今天只显示时分，跨天补月日
+  static String _formatCheckedAt(DateTime at) {
+    final now = DateTime.now();
+    String p(int n) => n.toString().padLeft(2, '0');
+    final hm = '${p(at.hour)}:${p(at.minute)}';
+    final sameDay = at.year == now.year &&
+        at.month == now.month &&
+        at.day == now.day;
+    return sameDay
+        ? '上次检测 $hm'
+        : '上次检测 ${p(at.month)}-${p(at.day)} $hm';
   }
 
   Widget _summaryChip(
@@ -1121,7 +1040,7 @@ class _SitePageState extends State<SitePage> {
       MaterialPageRoute(builder: (_) => SiteEditPage(site: site)),
     );
     if (!mounted || site == null) return;
-    setState(() => _results.remove(site.key));
+    _check.forget(<String>[site.key]);
   }
 
   /// 长按卡片弹出的操作：编辑 / 复制地址 / 删除。
@@ -1222,10 +1141,7 @@ class _SitePageState extends State<SitePage> {
     if (ok != true || !mounted) return;
     final removed = await context.read<AppState>().removeSites([site]);
     if (!mounted) return;
-    setState(() {
-      _results.remove(site.key);
-      _busy.remove(site.key);
-    });
+    _check.forget(<String>[site.key]);
     showToast(
       context,
       removed > 0 ? '已删除「$name」' : '删除失败',

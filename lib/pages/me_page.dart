@@ -124,6 +124,9 @@ class MePage extends StatelessWidget {
   }
 
   /// 从备份文件恢复数据（覆盖式），恢复后刷新内存状态。
+  ///
+  /// 全程挂一个不可取消的进度弹窗：恢复是「覆盖写 + 逐条落盘」，几十上百条时
+  /// 在 Windows 上要好几秒，以前没有任何反馈，用户只会以为点了没反应。
   Future<void> _restoreData(BuildContext context) async {
     final confirmed = await _confirmClear(
       context,
@@ -131,10 +134,33 @@ class MePage extends StatelessWidget {
       '恢复将覆盖当前的视频源、播放记录、收藏夹和设置项，确定继续吗？',
     );
     if (!confirmed) return;
-    final result = await DataBackup.restore();
     if (!context.mounted) return;
-    if (result.ok) {
-      await context.read<AppState>().reloadAll();
+
+    final progress =
+        ValueNotifier<RestoreProgress>(const RestoreProgress('准备中', 0, 0));
+    // 不可取消：恢复中途退出会留下「一半旧数据 + 一半新数据」的烂摊子
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _RestoreProgressDialog(progress: progress),
+    );
+
+    var result = const BackupResult(ok: false, message: '恢复失败');
+    try {
+      result = await DataBackup.restore(
+        onProgress: (p) => progress.value = p,
+      );
+      if (result.ok && context.mounted) {
+        // 写库完成 → 重新加载内存状态，这一步也要给个交代
+        progress.value = const RestoreProgress('正在刷新数据', 0, 0);
+        await context.read<AppState>().reloadAll();
+      }
+    } finally {
+      if (context.mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+      }
+      // 不 dispose：弹窗的退场动画还会读一次 ValueNotifier，
+      // 提前释放会抛「used after being disposed」。一个几十字节的对象，留着无妨。
     }
     if (!context.mounted) return;
     showToast(context, result.message, success: result.ok);
@@ -1282,6 +1308,49 @@ class _UpdateUrlDialogState extends State<_UpdateUrlDialog> {
           child: const Text('保存'),
         ),
       ],
+    );
+  }
+}
+
+/// 恢复备份的进度弹窗（不可取消）。
+///
+/// 阶段文字 + 进度条 + 已写入条数，风格对齐源管理里的「导入配置」弹窗：
+/// 恢复过程中唯一能看的东西，别让用户对着一个静止的确认框等。
+class _RestoreProgressDialog extends StatelessWidget {
+  final ValueNotifier<RestoreProgress> progress;
+
+  const _RestoreProgressDialog({required this.progress});
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<RestoreProgress>(
+      valueListenable: progress,
+      builder: (context, value, _) {
+        final isDark = Theme.of(context).brightness == Brightness.dark;
+        return AlertDialog(
+          title: const Text('正在恢复数据'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(value.stage, style: const TextStyle(fontSize: 13)),
+              const SizedBox(height: 10),
+              LinearProgressIndicator(value: value.value, minHeight: 4),
+              if (value.determinate) ...[
+                const SizedBox(height: 8),
+                Text(
+                  '${value.done} / ${value.total}',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color:
+                        isDark ? AppColors.darkSubText : AppColors.lightSubText,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
     );
   }
 }
