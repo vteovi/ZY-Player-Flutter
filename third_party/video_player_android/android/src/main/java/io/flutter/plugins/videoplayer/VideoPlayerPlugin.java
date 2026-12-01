@@ -8,6 +8,8 @@ import android.content.Context;
 import android.util.LongSparseArray;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
 import io.flutter.FlutterInjector;
 import io.flutter.Log;
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
@@ -65,6 +67,9 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
         new MethodChannel(binding.getBinaryMessenger(), NETWORK_STATS_CHANNEL);
     networkStatsChannel.setMethodCallHandler(this::onNetworkStatsCall);
 
+    // 画面尺寸变化的侧信道（片头广告与正片比例不同时，Dart 侧靠它纠正布局）
+    VideoSizeEvents.register(binding.getBinaryMessenger());
+
     binding
         .getPlatformViewRegistry()
         .registerViewFactory(
@@ -82,6 +87,7 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
       networkStatsChannel.setMethodCallHandler(null);
       networkStatsChannel = null;
     }
+    VideoSizeEvents.unregister();
     flutterState = null;
     onDestroy();
   }
@@ -204,6 +210,21 @@ public class VideoPlayerPlugin implements FlutterPlugin, AndroidVideoPlayerApi {
     final String channelSuffix = Long.toString(id);
     VideoPlayerInstanceApi.setUp(messenger, channelSuffix, player);
     player.setDisposeHandler(() -> VideoPlayerInstanceApi.setUp(messenger, channelSuffix, null));
+
+    // 分辨率变化（例如同一路 HLS 里 16:9 片头广告接 9:16 正片）时把真实尺寸推给 Dart，
+    // 否则 Dart 侧只能拿到第一段视频的宽高，正片会被按广告的比例拉伸。
+    player
+        .getExoPlayer()
+        .addListener(
+            new Player.Listener() {
+              @Override
+              public void onVideoSizeChanged(@NonNull VideoSize videoSize) {
+                final int[] size = player.getDisplaySize(videoSize);
+                if (size != null) {
+                  VideoSizeEvents.send(id, size[0], size[1]);
+                }
+              }
+            });
 
     videoPlayers.put(id, player);
   }

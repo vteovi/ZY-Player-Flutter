@@ -11,6 +11,7 @@ import '../services/http_service.dart';
 import '../services/parse_service.dart';
 import '../services/system_control.dart';
 import '../services/video_network_stats.dart';
+import '../services/video_size_watcher.dart';
 import '../services/zy_database.dart';
 import '../utils/player_options.dart';
 import '../utils/toast.dart';
@@ -256,6 +257,15 @@ class _PlayPageState extends State<PlayPage> {
   /// 上一次看到的视频尺寸，用于在尺寸变化时重建画面
   Size _lastVideoSize = Size.zero;
 
+  /// 播放内核当前**真实**画面尺寸。
+  ///
+  /// `video_player` 只在第一帧上报一次宽高，同一个播放器里分辨率变了不会更新，
+  /// 所以「16:9 片头广告接 9:16 正片」这类源会一直按广告比例布局、把正片拉横。
+  /// 这里换成双通道：初帧比例做兜底，Android 侧 ExoPlayer 的
+  /// `onVideoSizeChanged` 推送过来后以真实尺寸为准（见 services/video_size_watcher.dart）。
+  Size? _liveSize;
+  StreamSubscription<VideoSizeUpdate>? _sizeSub;
+
   /// Android API 等级，仅用于诊断信息
   int _sdkInt = 0;
 
@@ -354,6 +364,8 @@ class _PlayPageState extends State<PlayPage> {
       SystemControl.setKeepScreenOn(false);
     }
     _controller.removeListener(_onControllerUpdate);
+    unawaited(_sizeSub?.cancel());
+    _sizeSub = null;
     _controller.dispose();
     _pointers.clear();
     // ⚠️ 退出播放页必须把方向偏好**清空**（空列表 = 交还系统决定），
@@ -393,6 +405,9 @@ class _PlayPageState extends State<PlayPage> {
 
     _playUrl = target;
     _controller.removeListener(_onControllerUpdate);
+    // 旧播放器马上要被释放，先停掉它的尺寸订阅
+    unawaited(_sizeSub?.cancel());
+    _sizeSub = null;
     await _controller.dispose();
     if (!mounted) return;
     _controller = VideoPlayerController.networkUrl(
@@ -416,6 +431,9 @@ class _PlayPageState extends State<PlayPage> {
     });
     _playUrl = _currentUrl;
     _controller.removeListener(_onControllerUpdate);
+    // 旧播放器马上要被释放，先停掉它的尺寸订阅
+    unawaited(_sizeSub?.cancel());
+    _sizeSub = null;
     await _controller.dispose();
     if (!mounted) return;
     _controller = VideoPlayerController.networkUrl(
@@ -438,9 +456,16 @@ class _PlayPageState extends State<PlayPage> {
   }
 
   Future<void> _initPlayer({double seekTo = 0}) async {
+    // 换集 / 换线路：上一个播放器的真实尺寸作废，等新播放器报上来；
+    // 否则新片会先按旧片的比例闪一下
+    unawaited(_sizeSub?.cancel());
+    _sizeSub = null;
+    _liveSize = null;
     try {
       await _controller.initialize();
       if (!mounted) return;
+      // 拿到播放器实例就开始听分辨率变化（片头广告接正片时比例会变）
+      _watchVideoSize(_controller);
       // 新控制器的倍速恒为 1.0：换集 / 重试后要重新应用当前选中的倍速
       if (_speed != 1.0) await _controller.setPlaybackSpeed(_speed);
       if (seekTo > 0) {
@@ -457,6 +482,56 @@ class _PlayPageState extends State<PlayPage> {
       }
       // 暴露真实报错，便于定位是 403 / mime / codec 哪种（之前被 catch(_) 吞掉）
       debugPrint('[PlayPage] 内置播放器初始化失败: $e');
+    }
+  }
+
+  /// 订阅这个播放器实例的「真实画面尺寸」推送。
+  ///
+  /// 同一路流中途换片源（片头广告 16:9 → 正片 9:16）时，ExoPlayer 会报新的宽高，
+  /// 这里立刻改布局比例，正片就不会再被广告的比例拉伸；
+  /// 全屏且没手动指定比例时，顺带把屏幕也转到匹配的方向。
+  void _watchVideoSize(VideoPlayerController controller) {
+    // playerId 在 video_player 里被标了 @visibleForTesting（其实一直是公共字段），
+    // 这里需要它和 Android 侧的播放器实例对上号，只能忽略这条 lint。
+    // ignore: invalid_use_of_visible_for_testing_member
+    final playerId = controller.playerId;
+    if (playerId <= 0) return;
+    unawaited(_sizeSub?.cancel());
+    final watched = controller;
+    _sizeSub = VideoSizeWatcher.watch(playerId).listen((update) {
+      // 换集后旧订阅可能还没取消完，来晚了就丢掉
+      if (!mounted || !identical(watched, _controller)) return;
+      final previous = _liveSize;
+      final size = Size(update.width.toDouble(), update.height.toDouble());
+      final changedShape = previous == null ||
+          (previous.aspectRatio - size.aspectRatio).abs() >= 0.02;
+      setState(() => _liveSize = size);
+      if (changedShape &&
+          _aspect.ratio == null &&
+          _fullscreen &&
+          _forceLandscape == null) {
+        unawaited(_applyFullscreenOrientation());
+      }
+      if (changedShape && _inPip) {
+        // 小窗里换片源：让系统重排小窗比例（横的广告 → 竖的正片），
+        // 否则正片会被塞进 16:9 的小窗，左右各留一条黑边。
+        unawaited(_updatePipAspect());
+      }
+    });
+  }
+
+  /// 画中画里画面比例变了：请系统按新比例重排小窗。
+  ///
+  /// 只有安卓侧实现了 `updatePipAspect`；桌面端的 PiP 是真实窗口，形状在进入时
+  /// 就定下来了，通道返回空实现，这里静默忽略即可。
+  Future<void> _updatePipAspect() async {
+    try {
+      await _pipChannel.invokeMethod<bool>(
+        'updatePipAspect',
+        {'aspect': _displayAspectRatio},
+      );
+    } catch (_) {
+      // 老系统 / 桌面端不支持动态改比例：保持进入小窗时的形状
     }
   }
 
@@ -1389,9 +1464,17 @@ class _PlayPageState extends State<PlayPage> {
 
   /// 视频自身的显示比例。
   ///
-  /// 这里直接取 `value.size` 而不是 `value.aspectRatio`：后者在尺寸为空时会返回
+  /// 优先用播放内核推送的真实尺寸：同一路流里换了分辨率（片头广告 → 正片），
+  /// `value.size` 不会更新，只有侧信道知道新的宽高。
+  ///
+  /// 退而取 `value.size` 而不是 `value.aspectRatio`：后者在尺寸为空时会返回
   /// **1.0**，那会把画面摆进一个正方形里，比横屏拉伸更离谱。尺寸拿不到时退回 16:9。
   double get _naturalAspectRatio {
+    final live = _liveSize;
+    if (live != null && live.width > 0 && live.height > 0) {
+      final ratio = live.width / live.height;
+      if (ratio.isFinite && ratio > 0) return ratio;
+    }
     final size = _controller.value.size;
     if (size.width > 0 && size.height > 0) {
       final ratio = size.width / size.height;
