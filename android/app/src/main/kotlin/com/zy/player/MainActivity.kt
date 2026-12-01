@@ -93,12 +93,22 @@ class MainActivity : FlutterActivity() {
                             // 按视频实际显示比例设置 PiP 窗口形状（Dart 侧传 aspect 双精度，
                             // 已含用户手动设置的比例 + 交换宽高），让小窗贴合画面、少黑边；
                             // 拿不到时退回 16:9。
-                            val aspect = call.argument<Double>("aspect") ?: (16.0 / 9.0)
-                            val num = (aspect * 1000.0).roundToInt().coerceAtLeast(1)
-                            val params = PictureInPictureParams.Builder()
-                                .setAspectRatio(Rational(num, 1000))
-                                .build()
-                            enterPictureInPictureMode(params)
+                            enterPictureInPictureMode(pipParams(call.argument<Double>("aspect")))
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    } else {
+                        result.success(false)
+                    }
+                }
+                // 已经在画中画里时画面比例变了（16:9 片头广告 → 9:16 正片）：
+                // 重设一次小窗比例，让系统把窗口从横的重新排成竖的，
+                // 否则正片会被塞进 16:9 的小窗，左右各留一条黑边。
+                "updatePipAspect" -> {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        try {
+                            setPictureInPictureParams(pipParams(call.argument<Double>("aspect")))
                             result.success(true)
                         } catch (e: Exception) {
                             result.success(false)
@@ -110,6 +120,15 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    /// 由画面比例构造 PiP 参数；比例缺失/非法时退回 16:9。
+    private fun pipParams(aspect: Double?): PictureInPictureParams {
+        val safe = if (aspect == null || !aspect.isFinite() || aspect <= 0) 16.0 / 9.0 else aspect
+        val num = (safe * 1000.0).roundToInt().coerceAtLeast(1)
+        return PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(num, 1000))
+            .build()
     }
 
     // 调起第三方播放器打开视频地址，返回状态字符串给 Dart 侧提示用：

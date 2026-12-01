@@ -15,6 +15,7 @@ import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackParameters;
+import androidx.media3.common.VideoSize;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.analytics.AnalyticsListener;
 import androidx.media3.exoplayer.source.LoadEventInfo;
@@ -228,6 +229,36 @@ public abstract class VideoPlayer implements Messages.VideoPlayerInstanceApi {
   @NonNull
   public ExoPlayer getExoPlayer() {
     return exoPlayer;
+  }
+
+  /**
+   * 供 Dart 布局使用的「正立后」画面尺寸。
+   *
+   * <p>与 {@code TextureExoPlayerEventListener#sendInitialized} 用同一套朝向判断：当纹理
+   * 由引擎自行裁剪/旋转时（SurfaceTexture 后端），{@link VideoSize} 报的是旋转前的解码尺寸，
+   * 竖屏源（1920x1080 + 90 度旋转标记）必须把宽高对调，否则 Dart 侧会当成横屏；
+   * ImageReader 后端下引擎不旋转纹理、由 Dart 侧自己转，宽高保持不交换。
+   *
+   * @return {width, height}；尺寸无效时返回 null。
+   */
+  @Nullable
+  @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
+  public int[] getDisplaySize(@NonNull VideoSize videoSize) {
+    int width = videoSize.width;
+    int height = videoSize.height;
+    if (width <= 0 || height <= 0) {
+      return null;
+    }
+    if (surfaceProducer != null && surfaceProducer.handlesCropAndRotation()) {
+      final Format format = exoPlayer.getVideoFormat();
+      final int rotation = format == null ? 0 : format.rotationDegrees;
+      if (rotation == 90 || rotation == 270) {
+        final int swap = width;
+        width = height;
+        height = swap;
+      }
+    }
+    return new int[] {width, height};
   }
 
   public void dispose() {
