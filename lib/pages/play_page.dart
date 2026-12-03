@@ -277,6 +277,12 @@ class _PlayPageState extends State<PlayPage> {
   /// 所以换集就清掉，免得「这集明明没字幕却冒出一堆乱码」。
   SubtitleTrack? _subtitle;
 
+  /// 字幕偏移改动的重绘信号。
+  ///
+  /// 字幕层平时只听 `_controller`，暂停时它一动不动；而在暂停时对时间轴
+  /// 正是最常用的场景，所以面板每改一次偏移就在这里 +1，逼字幕层重算一次。
+  final ValueNotifier<int> _subtitleRev = ValueNotifier<int>(0);
+
   /// Android API 等级，仅用于诊断信息
   int _sdkInt = 0;
 
@@ -378,6 +384,7 @@ class _PlayPageState extends State<PlayPage> {
     unawaited(_sizeSub?.cancel());
     _sizeSub = null;
     _controller.dispose();
+    _subtitleRev.dispose();
     _pointers.clear();
     // ⚠️ 退出播放页必须把方向偏好**清空**（空列表 = 交还系统决定），
     // 而不是锁死 portraitUp——否则在平板上（系统横屏但 App 被锁竖屏）整个 App
@@ -1036,6 +1043,8 @@ class _PlayPageState extends State<PlayPage> {
           : SubtitleSource.xunlei,
       initialLanguage: cfg.subtitleLanguage,
       current: _subtitle,
+      // 面板里改一次偏移就戳一下，暂停状态下画面也能立刻对齐
+      onOffsetChanged: () => _subtitleRev.value++,
     );
     // null = 点了面板外面取消。偏移可能已经在面板里调过，那是实时生效的，
     // 这里不用再做什么。
@@ -1047,16 +1056,17 @@ class _PlayPageState extends State<PlayPage> {
 
   /// 画面上的字幕层。
   ///
-  /// 直接监听 controller 的 value：它每 100ms 左右变一次，字幕跟着进度走。
-  /// 只有这一小块重建，不会带着整个播放页每帧刷新。
+  /// 同时监听控制器与 [_subtitleRev]：前者让字幕跟着进度走（约 100ms 一次），
+  /// 后者负责暂停时调整偏移后的即时重画。只有这一小块重建，不会带着整个
+  /// 播放页每帧刷新。
   Widget _buildSubtitleLayer(Size area) {
     final track = _subtitle;
     if (track == null || track.isEmpty) return const SizedBox.shrink();
     final fontSize = _subtitleFontSize(area);
-    return ValueListenableBuilder<VideoPlayerValue>(
-      valueListenable: _controller,
-      builder: (context, value, _) {
-        final cue = track.cueAt(value.position.inMilliseconds);
+    return AnimatedBuilder(
+      animation: Listenable.merge([_controller, _subtitleRev]),
+      builder: (context, _) {
+        final cue = track.cueAt(_controller.value.position.inMilliseconds);
         if (cue == null) return const SizedBox.shrink();
         return IgnorePointer(
           child: Align(

@@ -4,6 +4,8 @@
 /// 下面按语言筛选（仅 OpenSubtitles），结果点一条就下载并立即加载。
 library;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../models/subtitle.dart';
@@ -40,6 +42,7 @@ Future<SubtitlePick?> showSubtitleSearchSheet({
   SubtitleSource initialSource = SubtitleSource.xunlei,
   String initialLanguage = 'chi',
   SubtitleTrack? current,
+  VoidCallback? onOffsetChanged,
 }) {
   return showModalBottomSheet<SubtitlePick>(
     context: context,
@@ -50,6 +53,7 @@ Future<SubtitlePick?> showSubtitleSearchSheet({
       initialSource: initialSource,
       initialLanguage: initialLanguage,
       current: current,
+      onOffsetChanged: onOffsetChanged,
     ),
   );
 }
@@ -63,12 +67,17 @@ class SubtitleSearchSheet extends StatefulWidget {
   /// 已经加载的字幕（有的话顶部显示出来，可以微调时间轴或关掉）
   final SubtitleTrack? current;
 
+  /// 偏移被改动时回调。播放页据此让画面上的字幕**当场重画**——
+  /// 暂停状态下视频控制器不会再发通知，不主动通知就看不到变化。
+  final VoidCallback? onOffsetChanged;
+
   const SubtitleSearchSheet({
     super.key,
     required this.title,
     this.initialSource = SubtitleSource.xunlei,
     this.initialLanguage = 'chi',
     this.current,
+    this.onOffsetChanged,
   });
 
   @override
@@ -87,6 +96,9 @@ class _SubtitleSearchSheetState extends State<SubtitleSearchSheet> {
   String? _downloadingUrl;
   List<OnlineSubtitle> _results = const [];
 
+  /// 长按连发用的计时器，松手 / 面板关闭都要取消
+  Timer? _repeatTimer;
+
   @override
   void initState() {
     super.initState();
@@ -102,6 +114,7 @@ class _SubtitleSearchSheetState extends State<SubtitleSearchSheet> {
 
   @override
   void dispose() {
+    _stopRepeat();
     _query.dispose();
     super.dispose();
   }
@@ -341,12 +354,11 @@ class _SubtitleSearchSheetState extends State<SubtitleSearchSheet> {
           const SizedBox(height: 8),
           Row(
             children: [
-              _tinyButton('提前 0.5s',
-                  () => setState(() => track.offsetMs -= 500)),
+              _stepButton('提前 0.5s', () => _nudge(-500)),
               const SizedBox(width: 8),
               // 点中间的数值直接归零
               InkWell(
-                onTap: () => setState(() => track.offsetMs = 0),
+                onTap: () => _nudge(-track.offsetMs),
                 borderRadius: BorderRadius.circular(6),
                 child: Padding(
                   padding:
@@ -358,28 +370,70 @@ class _SubtitleSearchSheetState extends State<SubtitleSearchSheet> {
                 ),
               ),
               const SizedBox(width: 8),
-              _tinyButton('延后 0.5s',
-                  () => setState(() => track.offsetMs += 500)),
+              _stepButton('延后 0.5s', () => _nudge(500)),
               const Spacer(),
               Text('${track.length} 条',
                   style: TextStyle(fontSize: 11.5, color: subText)),
             ],
           ),
+          const SizedBox(height: 6),
+          Text('单击走 0.5 秒，按住不放可连续调整',
+              style: TextStyle(fontSize: 10.5, color: subText)),
         ],
       ),
     );
   }
 
-  Widget _tinyButton(String label, VoidCallback onTap) {
-    return OutlinedButton(
-      onPressed: onTap,
-      style: OutlinedButton.styleFrom(
-        minimumSize: const Size(0, 30),
+  /// 改偏移并立刻通知播放页重画字幕。
+  ///
+  /// ±120 秒已经远超实际需要，这里兜一下：长按失控时也别把时间轴拉飞。
+  void _nudge(int deltaMs) {
+    final track = _track;
+    if (track == null || deltaMs == 0) return;
+    final next = (track.offsetMs + deltaMs).clamp(-120000, 120000);
+    // 已经顶到上限就别再重建了，长按按着不放时这里是空转
+    if (next == track.offsetMs) return;
+    setState(() => track.offsetMs = next);
+    widget.onOffsetChanged?.call();
+  }
+
+  /// 长按连发：先等 200ms 再以 90ms 的间隔重复，约 5 秒/秒。
+  ///
+  /// 不用 `Timer.periodic` 立刻开跑，是因为长按判定本身要 500ms，
+  /// 再叠一个短延迟手感更稳，也不会和单击的 0.5s 抢触发。
+  void _startRepeat(VoidCallback step) {
+    _stopRepeat();
+    step();
+    _repeatTimer = Timer(const Duration(milliseconds: 200), () {
+      _repeatTimer =
+          Timer.periodic(const Duration(milliseconds: 90), (_) => step());
+    });
+  }
+
+  void _stopRepeat() {
+    _repeatTimer?.cancel();
+    _repeatTimer = null;
+  }
+
+  /// 「提前 / 延后」按钮：单击一步，长按连发，松手即停。
+  Widget _stepButton(String label, VoidCallback onStep) {
+    final scheme = Theme.of(context).colorScheme;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onStep,
+      onLongPressStart: (_) => _startRepeat(onStep),
+      onLongPressEnd: (_) => _stopRepeat(),
+      onLongPressCancel: _stopRepeat,
+      child: Container(
+        height: 30,
         padding: const EdgeInsets.symmetric(horizontal: 10),
-        visualDensity: VisualDensity.compact,
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          border: Border.all(color: scheme.outlineVariant),
+          borderRadius: BorderRadius.circular(15),
+        ),
+        child: Text(label, style: const TextStyle(fontSize: 12)),
       ),
-      child: Text(label, style: const TextStyle(fontSize: 12)),
     );
   }
 
