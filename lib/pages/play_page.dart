@@ -1982,9 +1982,9 @@ class _PlayPageState extends State<PlayPage> {
     );
   }
 
-  /// 画中画（PiP）模式下的画面：整屏纯黑底 + 居中视频，**不含任何 Flutter UI**
+  /// 画中画（PiP）模式下的画面：整屏纯黑底 + 居中视频 + 字幕，**不含任何控件**
   /// （无标题栏、无进度条、无控制按钮、无详情）。这样 PiP 窗口里就是「全屏视频」，
-  /// 而不是把整页（含控件）缩小塞进角落。
+  /// 而不是把整页（含控件）缩小塞进角落。字幕属于画面内容，所以照常显示。
   Widget _buildPipBody() {
     // 仅桌面端（Windows/macOS/Linux）需要手动退出浮窗：系统无原生 PiP 关闭键。
     final isDesktop = Theme.of(context).platform == TargetPlatform.windows ||
@@ -2015,6 +2015,17 @@ class _PlayPageState extends State<PlayPage> {
                       color: Colors.black,
                       child: Center(child: _buildStage(frame)),
                     ),
+            ),
+            // 小窗里也要字幕：同样按 frame 尺寸居中一份。字幕层自己是
+            // IgnorePointer，不会抢走小窗的拖动 / 双击还原。
+            Positioned.fill(
+              child: Center(
+                child: SizedBox(
+                  width: frame.width,
+                  height: frame.height,
+                  child: _buildSubtitleLayer(frame),
+                ),
+              ),
             ),
             // 缩放热区：无边框小窗没有系统可命中的边框（鼠标消息又都发给 Flutter
             // 子视图），所以在 Flutter 侧沿四边/四角铺一圈透明热区，拖到就让原生
