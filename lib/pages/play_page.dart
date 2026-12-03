@@ -2265,6 +2265,18 @@ class _PlayPageState extends State<PlayPage> {
             Positioned.fill(
               child: Center(child: _buildStage(frame)),
             ),
+            // 字幕必须单独铺一层：全屏走的是 _buildStage（不含字幕），直接换成
+            // _buildVideoArea 会多带一个点击目标是「切全屏」的手势层，和下面这层
+            // 抢事件。所以按 frame 尺寸自己居中一份，位置和竖屏一致。
+            Positioned.fill(
+              child: Center(
+                child: SizedBox(
+                  width: frame.width,
+                  height: frame.height,
+                  child: _buildSubtitleLayer(frame),
+                ),
+              ),
+            ),
             // 手势层铺满整屏（两侧留黑也能滑），但压在控制层之下。
             // 全屏时单击开关控制层，所以这里要多接管 onTap。
             _buildGestureLayer(onTap: _toggleControls),
