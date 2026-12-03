@@ -99,6 +99,10 @@ class _SubtitleSearchSheetState extends State<SubtitleSearchSheet> {
   /// 长按连发用的计时器，松手 / 面板关闭都要取消
   Timer? _repeatTimer;
 
+  /// 偏移数字刚变过时短暂高亮，给「按到了」一个明确反馈
+  bool _flash = false;
+  Timer? _flashTimer;
+
   @override
   void initState() {
     super.initState();
@@ -115,6 +119,7 @@ class _SubtitleSearchSheetState extends State<SubtitleSearchSheet> {
   @override
   void dispose() {
     _stopRepeat();
+    _flashTimer?.cancel();
     _query.dispose();
     super.dispose();
   }
@@ -356,16 +361,27 @@ class _SubtitleSearchSheetState extends State<SubtitleSearchSheet> {
             children: [
               _stepButton('提前 0.5s', () => _nudge(-500)),
               const SizedBox(width: 8),
-              // 点中间的数值直接归零
+              // 点中间的数值直接归零；改动瞬间高亮一下，表示已经写进去了
               InkWell(
                 onTap: () => _nudge(-track.offsetMs),
                 borderRadius: BorderRadius.circular(6),
-                child: Padding(
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 160),
                   padding:
                       const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: _flash
+                        ? scheme.primary.withValues(alpha: 0.18)
+                        : Colors.transparent,
+                    borderRadius: BorderRadius.circular(6),
+                  ),
                   child: Text(
                     _formatOffset(track.offsetMs),
-                    style: TextStyle(fontSize: 12.5, color: subText),
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: _flash ? scheme.primary : subText,
+                      fontWeight: _flash ? FontWeight.w600 : FontWeight.w400,
+                    ),
                   ),
                 ),
               ),
@@ -377,8 +393,10 @@ class _SubtitleSearchSheetState extends State<SubtitleSearchSheet> {
             ],
           ),
           const SizedBox(height: 6),
-          Text('单击走 0.5 秒，按住不放可连续调整',
-              style: TextStyle(fontSize: 10.5, color: subText)),
+          Text(
+            '单击 0.5 秒、按住连续调整；改完立即生效，画面上的字幕会跟着挪，不用再确认',
+            style: TextStyle(fontSize: 10.5, color: subText, height: 1.35),
+          ),
         ],
       ),
     );
@@ -393,8 +411,17 @@ class _SubtitleSearchSheetState extends State<SubtitleSearchSheet> {
     final next = (track.offsetMs + deltaMs).clamp(-120000, 120000);
     // 已经顶到上限就别再重建了，长按按着不放时这里是空转
     if (next == track.offsetMs) return;
-    setState(() => track.offsetMs = next);
+    setState(() {
+      track.offsetMs = next;
+      _flash = true;
+    });
     widget.onOffsetChanged?.call();
+    // 长按连发时每次都重置，松手后统一淡回去
+    _flashTimer?.cancel();
+    _flashTimer = Timer(const Duration(milliseconds: 260), () {
+      if (!mounted) return;
+      setState(() => _flash = false);
+    });
   }
 
   /// 长按连发：先等 200ms 再以 90ms 的间隔重复，约 5 秒/秒。
