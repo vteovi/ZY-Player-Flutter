@@ -5,9 +5,11 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:video_player/video_player.dart';
 
+import '../models/subtitle.dart';
 import '../models/video.dart';
 import '../providers/app_state.dart';
 import '../services/http_service.dart';
+import '../services/online_subtitle.dart';
 import '../services/parse_service.dart';
 import '../services/system_control.dart';
 import '../services/video_network_stats.dart';
@@ -15,6 +17,7 @@ import '../services/video_size_watcher.dart';
 import '../services/zy_database.dart';
 import '../utils/player_options.dart';
 import '../utils/toast.dart';
+import '../widgets/subtitle_sheet.dart';
 import '../widgets/video_card.dart';
 
 /// 播放页：视频播放 + 画面比例/大小调节 + 选集 + 收藏 + 自动记录进度
@@ -265,6 +268,14 @@ class _PlayPageState extends State<PlayPage> {
   /// `onVideoSizeChanged` 推送过来后以真实尺寸为准（见 services/video_size_watcher.dart）。
   Size? _liveSize;
   StreamSubscription<VideoSizeUpdate>? _sizeSub;
+
+  // ---- 外挂字幕 ----
+
+  /// 当前加载的字幕，null = 没开字幕。
+  ///
+  /// 只在内存里活一次：外挂字幕是按片源时间轴压的，换集后通用性没保证，
+  /// 所以换集就清掉，免得「这集明明没字幕却冒出一堆乱码」。
+  SubtitleTrack? _subtitle;
 
   /// Android API 等级，仅用于诊断信息
   int _sdkInt = 0;
@@ -935,6 +946,9 @@ class _PlayPageState extends State<PlayPage> {
       _lastError = null;
       _title = item.label;
       _currentUrl = item.value;
+      // 字幕是按单集时间轴压的，换集必须清掉，否则会把上一集的台词
+      // 显示在新一集上；换线路也走这里，同样适用
+      _subtitle = null;
       // 新控制器默认速度 1.0，长按加速标记复位，避免卡在加速态
       _longPressActive = false;
       _seekActive = false;
@@ -1008,6 +1022,92 @@ class _PlayPageState extends State<PlayPage> {
       default:
         break;
     }
+  }
+
+  /// 打开在线字幕面板：搜索、下载、加载，以及已加载字幕的时间轴微调。
+  Future<void> _openSubtitleSheet() async {
+    final cfg = context.read<AppState>().config;
+    final pick = await showSubtitleSearchSheet(
+      context: context,
+      // 用片名而不是集名搜索：「庆余年」比「庆余年 第01集」命中率高得多
+      title: _detail?.name ?? widget.title,
+      initialSource: cfg.subtitleSource == 'opensubtitles'
+          ? SubtitleSource.openSubtitles
+          : SubtitleSource.xunlei,
+      initialLanguage: cfg.subtitleLanguage,
+      current: _subtitle,
+    );
+    // null = 点了面板外面取消。偏移可能已经在面板里调过，那是实时生效的，
+    // 这里不用再做什么。
+    if (!mounted || pick == null) return;
+    setState(() => _subtitle = pick.track);
+    if (!mounted) return;
+    showToast(context, pick.track == null ? '已关闭字幕' : '字幕已加载');
+  }
+
+  /// 画面上的字幕层。
+  ///
+  /// 直接监听 controller 的 value：它每 100ms 左右变一次，字幕跟着进度走。
+  /// 只有这一小块重建，不会带着整个播放页每帧刷新。
+  Widget _buildSubtitleLayer(Size area) {
+    final track = _subtitle;
+    if (track == null || track.isEmpty) return const SizedBox.shrink();
+    final fontSize = _subtitleFontSize(area);
+    return ValueListenableBuilder<VideoPlayerValue>(
+      valueListenable: _controller,
+      builder: (context, value, _) {
+        final cue = track.cueAt(value.position.inMilliseconds);
+        if (cue == null) return const SizedBox.shrink();
+        return IgnorePointer(
+          child: Align(
+            // 略靠下但留余量：全屏时正好压在控制层上方，不挡进度条
+            alignment: const Alignment(0, 0.82),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  // 描边层：纯白字压在浅色画面上会糊掉，加一圈黑边
+                  _subtitleText(cue.text, fontSize, outlined: true),
+                  _subtitleText(cue.text, fontSize, outlined: false),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _subtitleText(String text, double fontSize, {required bool outlined}) {
+    return Text(
+      text,
+      textAlign: TextAlign.center,
+      maxLines: 3,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontSize: fontSize,
+        height: 1.28,
+        fontWeight: FontWeight.w600,
+        color: outlined ? null : Colors.white,
+        foreground: outlined
+            ? (Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = fontSize * 0.16
+              ..strokeJoin = StrokeJoin.round
+              ..color = Colors.black)
+            : null,
+      ),
+    );
+  }
+
+  /// 字幕字号按**画面短边**换算：横屏全屏、竖屏小窗、半屏右栏都协调。
+  /// 档位来自设置页（小 / 标准 / 大 / 特大）。
+  double _subtitleFontSize(Size area) {
+    const fractions = [0.032, 0.040, 0.048, 0.058];
+    final level = context.read<AppState>().config.subtitleSize.clamp(0, 3);
+    final shortSide = area.isEmpty ? 360.0 : area.shortestSide;
+    return (shortSide * fractions[level]).clamp(11.0, 42.0);
   }
 
   void _showEpisodePicker() {
@@ -2716,6 +2816,8 @@ class _PlayPageState extends State<PlayPage> {
         child: Stack(
           children: [
             Positioned.fill(child: _buildStage(area)),
+            // 字幕压在画面上、手势层之下：不吃触摸，也不能挡倍速/亮度的滑动
+            Positioned.fill(child: _buildSubtitleLayer(area)),
             if (interactive) _buildGestureLayer(onTap: _toggleFullscreen),
             if (interactive && _gestureActive)
               Positioned.fill(child: IgnorePointer(child: _buildGestureHud())),
@@ -3002,6 +3104,13 @@ class _PlayPageState extends State<PlayPage> {
               _speedPanelOpen = !_speedPanelOpen;
               _screenPanelOpen = false;
             }),
+          ),
+          // 字幕：开着的时候常亮，一眼能看出当前挂了外挂字幕
+          _controlButton(
+            icon: Icons.subtitles_outlined,
+            label: '字幕',
+            active: _subtitle != null,
+            onTap: _openSubtitleSheet,
           ),
           // 收藏按钮的显隐按「屏幕够不够宽」来定：
           // - 竖屏播放页：显示；
