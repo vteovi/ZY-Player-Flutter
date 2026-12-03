@@ -11,6 +11,7 @@ import '../services/system_control.dart';
 import '../services/update_service.dart';
 import '../utils/app_colors.dart';
 import '../utils/toast.dart';
+import '../widgets/common_widgets.dart';
 import '../widgets/view_mode_picker.dart';
 import 'site_page.dart';
 import 'sync_page.dart';
@@ -188,6 +189,65 @@ class MePage extends StatelessWidget {
     );
     if (picked != null && context.mounted) {
       await context.read<AppState>().setPlayerLongPressRate(picked);
+    }
+  }
+
+  /// 字幕字号：播放页按画面短边比例换算成实际字号，四档。
+  Future<void> _showSubtitleSizePicker(BuildContext context) async {
+    const labels = ['小', '标准', '大', '特大'];
+    final current = context.read<AppState>().config.subtitleSize;
+    final picked = await showPicker<int>(
+      context: context,
+      title: '字幕字号',
+      items: List<int>.generate(labels.length, (i) => i),
+      labelBuilder: (i) => labels[i],
+      selected: current,
+    );
+    if (picked != null && context.mounted) {
+      await context.read<AppState>().setSubtitleSize(picked);
+    }
+  }
+
+  /// 在线字幕默认来源：迅雷（中文命中率高）/ OpenSubtitles（多语言）。
+  Future<void> _showSubtitleSourcePicker(BuildContext context) async {
+    const keys = ['xunlei', 'opensubtitles'];
+    const labels = {
+      'xunlei': '迅雷字幕库（中文片名命中率高）',
+      'opensubtitles': 'OpenSubtitles（多语言，中文匹配一般）',
+    };
+    final current = context.read<AppState>().config.subtitleSource;
+    final picked = await showPicker<String>(
+      context: context,
+      title: '在线字幕来源',
+      items: keys,
+      labelBuilder: (key) => labels[key] ?? key,
+      selected: current,
+    );
+    if (picked != null && context.mounted) {
+      await context.read<AppState>().setSubtitleSource(picked);
+    }
+  }
+
+  /// 在线字幕默认语言（只对 OpenSubtitles 生效，迅雷那路不支持筛选）。
+  Future<void> _showSubtitleLanguagePicker(BuildContext context) async {
+    const keys = ['chi', 'zht', 'eng', 'jpn', ''];
+    const labels = {
+      'chi': '简体中文',
+      'zht': '繁体中文',
+      'eng': '英文',
+      'jpn': '日文',
+      '': '不限',
+    };
+    final current = context.read<AppState>().config.subtitleLanguage;
+    final picked = await showPicker<String>(
+      context: context,
+      title: '字幕语言',
+      items: keys,
+      labelBuilder: (key) => labels[key] ?? key,
+      selected: current,
+    );
+    if (picked != null && context.mounted) {
+      await context.read<AppState>().setSubtitleLanguage(picked);
     }
   }
 
@@ -392,6 +452,27 @@ class MePage extends StatelessWidget {
               _SettingsSection(
                 title: '播放',
                 children: [
+                  _SettingsTile(
+                    icon: Icons.subtitles_outlined,
+                    title: '字幕字号',
+                    subtitle:
+                        '当前：${const ['小', '标准', '大', '特大'][cfg.subtitleSize]}，播放页按画面大小自适应',
+                    onTap: () => _showSubtitleSizePicker(context),
+                  ),
+                  _SettingsTile(
+                    icon: Icons.cloud_download_outlined,
+                    title: '在线字幕来源',
+                    subtitle:
+                        '当前：${cfg.subtitleSource == 'opensubtitles' ? 'OpenSubtitles' : '迅雷字幕库'}',
+                    onTap: () => _showSubtitleSourcePicker(context),
+                  ),
+                  _SettingsTile(
+                    icon: Icons.translate,
+                    title: '字幕语言',
+                    subtitle:
+                        '当前：${const {'chi': '简体中文', 'zht': '繁体中文', 'eng': '英文', 'jpn': '日文', '': '不限'}[cfg.subtitleLanguage] ?? '不限'}（仅 OpenSubtitles 生效）',
+                    onTap: () => _showSubtitleLanguagePicker(context),
+                  ),
                   _SettingsTile(
                     icon: Icons.fast_forward,
                     title: '长按加速倍率',

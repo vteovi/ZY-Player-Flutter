@@ -502,6 +502,16 @@ class AppConfig {
   /// 之前选的是谁，方便重新选择。
   final String externalPlayerLabel;
 
+  /// 字幕字号档位：0 小 / 1 标准 / 2 大 / 3 特大。
+  /// 播放页按画面短边的比例换算成实际字号，横竖屏、半屏、小窗都协调。
+  final int subtitleSize;
+
+  /// 在线字幕默认来源：'xunlei' / 'opensubtitles'。
+  final String subtitleSource;
+
+  /// 在线字幕默认语言（仅 OpenSubtitles 支持筛选），空串表示不限。
+  final String subtitleLanguage;
+
   /// 版本更新清单地址（`update.json`）。
   /// 为空时用内置默认地址（`UpdateService.defaultManifestUrl`）。
   /// 直连 GitHub raw 不通时，可改成自己的服务器或 Gitee raw 地址。
@@ -524,6 +534,9 @@ class AppConfig {
     this.externalPlayerPath = '',
     this.externalPlayerPackage = '',
     this.externalPlayerLabel = '',
+    this.subtitleSize = 1,
+    this.subtitleSource = 'xunlei',
+    this.subtitleLanguage = 'chi',
     this.updateUrl = '',
   });
 
@@ -553,6 +566,16 @@ class AppConfig {
       externalPlayerPath: (json['externalPlayerPath'] ?? '').toString(),
       externalPlayerPackage: (json['externalPlayerPackage'] ?? '').toString(),
       externalPlayerLabel: (json['externalPlayerLabel'] ?? '').toString(),
+      subtitleSize: () {
+        final size = json['subtitleSize'];
+        final value = size is num ? size.toInt() : int.tryParse('$size') ?? 1;
+        return value.clamp(0, 3);
+      }(),
+      subtitleSource: () {
+        final source = (json['subtitleSource'] ?? 'xunlei').toString();
+        return source == 'opensubtitles' ? source : 'xunlei';
+      }(),
+      subtitleLanguage: (json['subtitleLanguage'] ?? 'chi').toString(),
       updateUrl: (json['updateUrl'] ?? '').toString(),
     );
   }
@@ -578,6 +601,9 @@ class AppConfig {
         'externalPlayerPath': externalPlayerPath,
         'externalPlayerPackage': externalPlayerPackage,
         'externalPlayerLabel': externalPlayerLabel,
+        'subtitleSize': subtitleSize,
+        'subtitleSource': subtitleSource,
+        'subtitleLanguage': subtitleLanguage,
         'updateUrl': updateUrl,
       };
 
@@ -596,6 +622,9 @@ class AppConfig {
     String? externalPlayerPath,
     String? externalPlayerPackage,
     String? externalPlayerLabel,
+    int? subtitleSize,
+    String? subtitleSource,
+    String? subtitleLanguage,
     String? updateUrl,
   }) =>
       AppConfig(
@@ -616,6 +645,9 @@ class AppConfig {
         externalPlayerPackage:
             externalPlayerPackage ?? this.externalPlayerPackage,
         externalPlayerLabel: externalPlayerLabel ?? this.externalPlayerLabel,
+        subtitleSize: subtitleSize ?? this.subtitleSize,
+        subtitleSource: subtitleSource ?? this.subtitleSource,
+        subtitleLanguage: subtitleLanguage ?? this.subtitleLanguage,
         updateUrl: updateUrl ?? this.updateUrl,
       );
 }

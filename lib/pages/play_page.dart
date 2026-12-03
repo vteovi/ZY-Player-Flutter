@@ -5,9 +5,11 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:video_player/video_player.dart';
 
+import '../models/subtitle.dart';
 import '../models/video.dart';
 import '../providers/app_state.dart';
 import '../services/http_service.dart';
+import '../services/online_subtitle.dart';
 import '../services/parse_service.dart';
 import '../services/system_control.dart';
 import '../services/video_network_stats.dart';
@@ -15,6 +17,7 @@ import '../services/video_size_watcher.dart';
 import '../services/zy_database.dart';
 import '../utils/player_options.dart';
 import '../utils/toast.dart';
+import '../widgets/subtitle_sheet.dart';
 import '../widgets/video_card.dart';
 
 /// 播放页：视频播放 + 画面比例/大小调节 + 选集 + 收藏 + 自动记录进度
@@ -266,6 +269,20 @@ class _PlayPageState extends State<PlayPage> {
   Size? _liveSize;
   StreamSubscription<VideoSizeUpdate>? _sizeSub;
 
+  // ---- 外挂字幕 ----
+
+  /// 当前加载的字幕，null = 没开字幕。
+  ///
+  /// 只在内存里活一次：外挂字幕是按片源时间轴压的，换集后通用性没保证，
+  /// 所以换集就清掉，免得「这集明明没字幕却冒出一堆乱码」。
+  SubtitleTrack? _subtitle;
+
+  /// 字幕偏移改动的重绘信号。
+  ///
+  /// 字幕层平时只听 `_controller`，暂停时它一动不动；而在暂停时对时间轴
+  /// 正是最常用的场景，所以面板每改一次偏移就在这里 +1，逼字幕层重算一次。
+  final ValueNotifier<int> _subtitleRev = ValueNotifier<int>(0);
+
   /// Android API 等级，仅用于诊断信息
   int _sdkInt = 0;
 
@@ -367,6 +384,7 @@ class _PlayPageState extends State<PlayPage> {
     unawaited(_sizeSub?.cancel());
     _sizeSub = null;
     _controller.dispose();
+    _subtitleRev.dispose();
     _pointers.clear();
     // ⚠️ 退出播放页必须把方向偏好**清空**（空列表 = 交还系统决定），
     // 而不是锁死 portraitUp——否则在平板上（系统横屏但 App 被锁竖屏）整个 App
@@ -935,6 +953,9 @@ class _PlayPageState extends State<PlayPage> {
       _lastError = null;
       _title = item.label;
       _currentUrl = item.value;
+      // 字幕是按单集时间轴压的，换集必须清掉，否则会把上一集的台词
+      // 显示在新一集上；换线路也走这里，同样适用
+      _subtitle = null;
       // 新控制器默认速度 1.0，长按加速标记复位，避免卡在加速态
       _longPressActive = false;
       _seekActive = false;
@@ -1008,6 +1029,95 @@ class _PlayPageState extends State<PlayPage> {
       default:
         break;
     }
+  }
+
+  /// 打开在线字幕面板：搜索、下载、加载，以及已加载字幕的时间轴微调。
+  Future<void> _openSubtitleSheet() async {
+    final cfg = context.read<AppState>().config;
+    final pick = await showSubtitleSearchSheet(
+      context: context,
+      // 用片名而不是集名搜索：「庆余年」比「庆余年 第01集」命中率高得多
+      title: _detail?.name ?? widget.title,
+      initialSource: cfg.subtitleSource == 'opensubtitles'
+          ? SubtitleSource.openSubtitles
+          : SubtitleSource.xunlei,
+      initialLanguage: cfg.subtitleLanguage,
+      current: _subtitle,
+      // 面板里改一次偏移就戳一下，暂停状态下画面也能立刻对齐
+      onOffsetChanged: () => _subtitleRev.value++,
+    );
+    // null = 点了面板外面取消。偏移可能已经在面板里调过，那是实时生效的，
+    // 这里不用再做什么。
+    if (!mounted || pick == null) return;
+    setState(() => _subtitle = pick.track);
+    if (!mounted) return;
+    showToast(context, pick.track == null ? '已关闭字幕' : '字幕已加载');
+  }
+
+  /// 画面上的字幕层。
+  ///
+  /// 同时监听控制器与 [_subtitleRev]：前者让字幕跟着进度走（约 100ms 一次），
+  /// 后者负责暂停时调整偏移后的即时重画。只有这一小块重建，不会带着整个
+  /// 播放页每帧刷新。
+  Widget _buildSubtitleLayer(Size area) {
+    final track = _subtitle;
+    if (track == null || track.isEmpty) return const SizedBox.shrink();
+    final fontSize = _subtitleFontSize(area);
+    return AnimatedBuilder(
+      animation: Listenable.merge([_controller, _subtitleRev]),
+      builder: (context, _) {
+        final cue = track.cueAt(_controller.value.position.inMilliseconds);
+        if (cue == null) return const SizedBox.shrink();
+        return IgnorePointer(
+          child: Align(
+            // 略靠下但留余量：全屏时正好压在控制层上方，不挡进度条
+            alignment: const Alignment(0, 0.82),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  // 描边层：纯白字压在浅色画面上会糊掉，加一圈黑边
+                  _subtitleText(cue.text, fontSize, outlined: true),
+                  _subtitleText(cue.text, fontSize, outlined: false),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _subtitleText(String text, double fontSize, {required bool outlined}) {
+    return Text(
+      text,
+      textAlign: TextAlign.center,
+      maxLines: 3,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontSize: fontSize,
+        height: 1.28,
+        fontWeight: FontWeight.w600,
+        color: outlined ? null : Colors.white,
+        foreground: outlined
+            ? (Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = fontSize * 0.16
+              ..strokeJoin = StrokeJoin.round
+              ..color = Colors.black)
+            : null,
+      ),
+    );
+  }
+
+  /// 字幕字号按**画面短边**换算：横屏全屏、竖屏小窗、半屏右栏都协调。
+  /// 档位来自设置页（小 / 标准 / 大 / 特大）。
+  double _subtitleFontSize(Size area) {
+    const fractions = [0.032, 0.040, 0.048, 0.058];
+    final level = context.read<AppState>().config.subtitleSize.clamp(0, 3);
+    final shortSide = area.isEmpty ? 360.0 : area.shortestSide;
+    return (shortSide * fractions[level]).clamp(11.0, 42.0);
   }
 
   void _showEpisodePicker() {
@@ -1872,9 +1982,9 @@ class _PlayPageState extends State<PlayPage> {
     );
   }
 
-  /// 画中画（PiP）模式下的画面：整屏纯黑底 + 居中视频，**不含任何 Flutter UI**
+  /// 画中画（PiP）模式下的画面：整屏纯黑底 + 居中视频 + 字幕，**不含任何控件**
   /// （无标题栏、无进度条、无控制按钮、无详情）。这样 PiP 窗口里就是「全屏视频」，
-  /// 而不是把整页（含控件）缩小塞进角落。
+  /// 而不是把整页（含控件）缩小塞进角落。字幕属于画面内容，所以照常显示。
   Widget _buildPipBody() {
     // 仅桌面端（Windows/macOS/Linux）需要手动退出浮窗：系统无原生 PiP 关闭键。
     final isDesktop = Theme.of(context).platform == TargetPlatform.windows ||
@@ -1905,6 +2015,17 @@ class _PlayPageState extends State<PlayPage> {
                       color: Colors.black,
                       child: Center(child: _buildStage(frame)),
                     ),
+            ),
+            // 小窗里也要字幕：同样按 frame 尺寸居中一份。字幕层自己是
+            // IgnorePointer，不会抢走小窗的拖动 / 双击还原。
+            Positioned.fill(
+              child: Center(
+                child: SizedBox(
+                  width: frame.width,
+                  height: frame.height,
+                  child: _buildSubtitleLayer(frame),
+                ),
+              ),
             ),
             // 缩放热区：无边框小窗没有系统可命中的边框（鼠标消息又都发给 Flutter
             // 子视图），所以在 Flutter 侧沿四边/四角铺一圈透明热区，拖到就让原生
@@ -2154,6 +2275,18 @@ class _PlayPageState extends State<PlayPage> {
           children: [
             Positioned.fill(
               child: Center(child: _buildStage(frame)),
+            ),
+            // 字幕必须单独铺一层：全屏走的是 _buildStage（不含字幕），直接换成
+            // _buildVideoArea 会多带一个点击目标是「切全屏」的手势层，和下面这层
+            // 抢事件。所以按 frame 尺寸自己居中一份，位置和竖屏一致。
+            Positioned.fill(
+              child: Center(
+                child: SizedBox(
+                  width: frame.width,
+                  height: frame.height,
+                  child: _buildSubtitleLayer(frame),
+                ),
+              ),
             ),
             // 手势层铺满整屏（两侧留黑也能滑），但压在控制层之下。
             // 全屏时单击开关控制层，所以这里要多接管 onTap。
@@ -2716,6 +2849,8 @@ class _PlayPageState extends State<PlayPage> {
         child: Stack(
           children: [
             Positioned.fill(child: _buildStage(area)),
+            // 字幕压在画面上、手势层之下：不吃触摸，也不能挡倍速/亮度的滑动
+            Positioned.fill(child: _buildSubtitleLayer(area)),
             if (interactive) _buildGestureLayer(onTap: _toggleFullscreen),
             if (interactive && _gestureActive)
               Positioned.fill(child: IgnorePointer(child: _buildGestureHud())),
@@ -3002,6 +3137,13 @@ class _PlayPageState extends State<PlayPage> {
               _speedPanelOpen = !_speedPanelOpen;
               _screenPanelOpen = false;
             }),
+          ),
+          // 字幕：开着的时候常亮，一眼能看出当前挂了外挂字幕
+          _controlButton(
+            icon: Icons.subtitles_outlined,
+            label: '字幕',
+            active: _subtitle != null,
+            onTap: _openSubtitleSheet,
           ),
           // 收藏按钮的显隐按「屏幕够不够宽」来定：
           // - 竖屏播放页：显示；

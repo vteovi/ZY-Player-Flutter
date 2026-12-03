@@ -422,6 +422,33 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 字幕字号档位（0 小 / 1 标准 / 2 大 / 3 特大）。
+  Future<void> setSubtitleSize(int size) async {
+    final next = size.clamp(0, 3);
+    if (_config.subtitleSize == next) return;
+    _config = _config.copyWith(subtitleSize: next);
+    await ZyDatabase.instance.put(DbNames.setting, _config.toJson());
+    notifyListeners();
+  }
+
+  /// 在线字幕默认来源：'xunlei' / 'opensubtitles'
+  Future<void> setSubtitleSource(String source) async {
+    final next = source == 'opensubtitles' ? source : 'xunlei';
+    if (_config.subtitleSource == next) return;
+    _config = _config.copyWith(subtitleSource: next);
+    await ZyDatabase.instance.put(DbNames.setting, _config.toJson());
+    notifyListeners();
+  }
+
+  /// 在线字幕默认语言（空串 = 不限）
+  Future<void> setSubtitleLanguage(String language) async {
+    final next = language.trim().toLowerCase();
+    if (_config.subtitleLanguage == next) return;
+    _config = _config.copyWith(subtitleLanguage: next);
+    await ZyDatabase.instance.put(DbNames.setting, _config.toJson());
+    notifyListeners();
+  }
+
   /// 设置版本更新清单地址（留空则回到内置默认地址）。
   Future<void> setUpdateUrl(String url) async {
     final next = url.trim();
