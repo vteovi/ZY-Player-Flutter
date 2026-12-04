@@ -7,6 +7,7 @@ import android.content.res.Configuration
 import android.media.AudioManager
 import android.net.Uri
 import android.provider.Settings
+import android.util.Log
 import android.util.Rational
 import android.view.WindowManager
 import androidx.core.content.FileProvider
@@ -93,13 +94,19 @@ class MainActivity : FlutterActivity() {
                             // 按视频实际显示比例设置 PiP 窗口形状（Dart 侧传 aspect 双精度，
                             // 已含用户手动设置的比例 + 交换宽高），让小窗贴合画面、少黑边；
                             // 拿不到时退回 16:9。
-                            enterPictureInPictureMode(pipParams(call.argument<Double>("aspect")))
-                            result.success(true)
+                            val params = pipParams(call.argument<Double>("aspect"))
+                            // enterPictureInPictureMode **不抛异常**，它用返回值表示有没有
+                            // 真的进小窗：Activity 还没回到前台、正在切页、系统策略拒绝时
+                            // 都是 false。以前不看返回值、一律回 true，结果就是「点了没进
+                            // 也没提示」。现在把结果分状态回给 Dart，各给各的提示。
+                            val entered = enterPictureInPictureMode(params)
+                            result.success(if (entered) "ok" else "rejected")
                         } catch (e: Exception) {
-                            result.success(false)
+                            Log.w("ZYPip", "enterPip 失败: ${e.javaClass.simpleName} ${e.message}")
+                            result.success("error")
                         }
                     } else {
-                        result.success(false)
+                        result.success("unsupported")
                     }
                 }
                 // 已经在画中画里时画面比例变了（16:9 片头广告 → 9:16 正片）：
@@ -122,9 +129,20 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    /// 由画面比例构造 PiP 参数；比例缺失/非法时退回 16:9。
+    /// 由画面比例构造 PiP 参数。
+    ///
+    /// ⚠️ 系统对 PiP 宽高比有**硬性范围** [1/2.39, 2.39]（约 0.4184 ~ 2.39），
+    /// `setAspectRatio` 一旦超范围会直接抛 IllegalArgumentException。这正是
+    /// 「有些视频点画中画提示不支持」的根因：比 9:20 更细长的竖屏短剧（如
+    /// 9:22 → 0.409）、超宽片（≥ 2.4:1），以及用户自定义的极端比例，全都会
+    /// 在这里炸掉。统一夹到合法区间：形状略有取舍，但至少能正常进小窗。
+    ///
+    /// 夹取留了余量（0.42 ~ 2.38）而不是贴边 0.41841：下面要四舍五入到千分位，
+    /// 贴边时可能被舍成 0.418，反而掉出下限继续抛异常。
     private fun pipParams(aspect: Double?): PictureInPictureParams {
-        val safe = if (aspect == null || !aspect.isFinite() || aspect <= 0) 16.0 / 9.0 else aspect
+        val fallback = 16.0 / 9.0
+        val raw = if (aspect == null || !aspect.isFinite() || aspect <= 0) fallback else aspect
+        val safe = raw.coerceIn(0.42, 2.38)
         val num = (safe * 1000.0).roundToInt().coerceAtLeast(1)
         return PictureInPictureParams.Builder()
             .setAspectRatio(Rational(num, 1000))
