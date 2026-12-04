@@ -847,15 +847,26 @@ class _PlayPageState extends State<PlayPage> {
         // 与安卓端 MainActivity 的 'com.zy.player/pip' 通道对应；把**实际显示比例**
         // （_displayAspectRatio，已含用户手动设置的比例 + 交换宽高）带过去，
         // 让 PiP 窗口形状贴合画面，避免「手动设了 9:16 但小窗还按 16:9 留黑边」。
-        final ok = await _pipChannel.invokeMethod<bool>(
+        //
+        // 返回值两平台不一样：安卓回状态字符串（ok / rejected / unsupported /
+        // error），Windows 的模拟小窗回布尔 true。所以这里按 dynamic 收，
+        // 再分开判断——以前一律当 bool 处理，安卓回 false 时通通报「系统不支持」，
+        // 把「暂时进不去」也误报成设备不支持，看不出真实原因。
+        final res = await _pipChannel.invokeMethod<dynamic>(
           'enterPip',
           {'aspect': _displayAspectRatio},
         );
-        if (ok != true && mounted) {
-          showToast(context, '当前设备/系统不支持画中画', success: false);
+        if (!mounted || res == true || res == 'ok') return;
+        if (res == 'unsupported') {
+          showToast(context, '当前系统版本不支持画中画（需要安卓 8.0 以上）',
+              success: false);
+        } else if (res == 'rejected') {
+          showToast(context, '暂时没能进入画中画，回到播放页后再点一次', success: false);
+        } else {
+          showToast(context, '进入画中画失败，请重试', success: false);
         }
       } catch (_) {
-        if (mounted) showToast(context, '当前设备/系统不支持画中画', success: false);
+        if (mounted) showToast(context, '进入画中画失败，请重试', success: false);
       }
     });
   }
