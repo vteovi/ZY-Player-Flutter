@@ -500,49 +500,23 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
+  /// 宽屏断点：到这个宽度就把详情拆成左右两栏。
+  ///
+  /// 阈值取 900 而不是 600：600 只是平板竖屏，一列海报加一列文字还撑得住；
+  /// 真正需要换排版的是桌面窗口和横屏平板 —— 单栏时海报被拉到满屏宽、
+  /// 简介一行两百多字符，读起来很累，右侧还留一大片空白。
+  static const double _wideBreakpoint = 900;
+
+  /// 单栏布局的最大内容宽度。窗口再宽也不把卡片拉满，避免一片大白。
+  static const double _narrowMaxWidth = 720;
+
   Widget _buildContent(Size size) {
     final detail = _detail!;
-    final content = SingleChildScrollView(
-      child: Column(
-        children: [
-          SizedBox(height: size.height * 0.1),
-          Center(
-            child: Container(
-              decoration: BoxDecoration(
-                border: Border.all(color: Colors.white, width: 3),
-                boxShadow: const [
-                  BoxShadow(color: Color(0x55ACACAC), blurRadius: 20),
-                ],
-              ),
-              child: detail.pic.isEmpty
-                  ? const SizedBox(width: 160, height: 220)
-                  : CachedNetworkImage(
-                      imageUrl: detail.pic,
-                      cacheManager: AppImageCache.instance,
-                      height: size.height * 0.36,
-                      fit: BoxFit.fitHeight,
-                      // 详情大图是焦点图，给到 600px 宽解码，清晰又不浪费内存
-                      memCacheWidth: 600,
-                      placeholder: (_, __) => const SizedBox(
-                        width: 160,
-                        height: 220,
-                        child: Center(child: CircularProgressIndicator()),
-                      ),
-                      errorWidget: (_, __, ___) => const SizedBox(
-                        width: 160,
-                        height: 220,
-                        child: Icon(Icons.broken_image, size: 48),
-                      ),
-                    ),
-            ),
-          ),
-          SizedBox(height: math.max(0, size.height * 0.08 - _actionLane)),
-          _buildInfoSection(detail),
-        ],
-      ),
-    );
+    final body = size.width >= _wideBreakpoint
+        ? _buildWideBody(size, detail)
+        : _buildNarrowBody(size, detail);
     // 只有一条线路时不必挂横向手势，省得和纵向滚动、文字选择互相争抢
-    if (_lines.length < 2) return content;
+    if (_lines.length < 2) return body;
     return GestureDetector(
       // 水平和纵向滚动各认各的方向，手指往上推仍然正常翻页
       onHorizontalDragStart: (_) => _lineDragDx = 0,
@@ -552,7 +526,96 @@ class _DetailPageState extends State<DetailPage> {
         _lineDragDx = 0;
         _handleLineSwipe(dx, d.primaryVelocity ?? 0);
       },
-      child: content,
+      child: body,
+    );
+  }
+
+  /// 竖屏 / 窄窗口：海报在上、信息卡片在下，卡片上沿压着收藏与播放。
+  Widget _buildNarrowBody(Size size, VideoDetail detail) {
+    return SingleChildScrollView(
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: _narrowMaxWidth),
+          child: Column(
+            children: [
+              SizedBox(height: size.height * 0.1),
+              _buildPosterCard(detail, height: size.height * 0.36),
+              SizedBox(height: math.max(0, size.height * 0.08 - _actionLane)),
+              _buildInfoSection(detail),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 宽屏：左海报常驻、右信息独立滚动。
+  ///
+  /// 桌面窗口通常很宽很矮，单栏时海报占满一屏、想改线路还得往下滚。
+  /// 拆成两栏后左边海报一直看得见，右边一屏内就能读完简介并点播放。
+  Widget _buildWideBody(Size size, VideoDetail detail) {
+    // 先按宽度算出想要的尺寸，再按窗口高度收一次：矮窗口（比如把桌面端
+    // 拉成 1600×500）里海报若保持 2:3 会顶出屏幕底边、撑出溢出条纹。
+    final wantWidth = (size.width * 0.26).clamp(220.0, 360.0);
+    final maxHeight = math.max(180.0, size.height - 76);
+    final posterHeight = math.min(wantWidth * 1.5, maxHeight);
+    final posterWidth = posterHeight / 1.5;
+    return Padding(
+      // 顶部让出返回按钮的位置，否则海报会压在它下面
+      padding: const EdgeInsets.fromLTRB(32, 60, 32, 0),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _buildPosterCard(detail,
+              height: posterHeight, width: posterWidth),
+          const SizedBox(width: 28),
+          Expanded(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.only(bottom: 32),
+              child: _buildWideInfoCard(detail),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 海报卡片：白描边 + 投影，保持原来的视觉。
+  ///
+  /// [height] 必填；[width] 不传时按图片自身比例（fitHeight），
+  /// 传了就按 2:3 的框裁切 —— 宽屏两栏高度得稳定，不能让海报高度随图变。
+  Widget _buildPosterCard(VideoDetail detail,
+      {required double height, double? width}) {
+    return Container(
+      width: width,
+      decoration: BoxDecoration(
+        border: Border.all(color: Colors.white, width: 3),
+        boxShadow: const [
+          BoxShadow(color: Color(0x55ACACAC), blurRadius: 20),
+        ],
+      ),
+      child: detail.pic.isEmpty
+          ? SizedBox(width: width ?? 160, height: height)
+          : CachedNetworkImage(
+              imageUrl: detail.pic,
+              cacheManager: AppImageCache.instance,
+              width: width,
+              height: height,
+              fit: width == null ? BoxFit.fitHeight : BoxFit.cover,
+              // 详情大图是焦点图，给到 600px 宽解码，清晰又不浪费内存
+              memCacheWidth: 600,
+              placeholder: (_, __) => SizedBox(
+                width: width ?? 160,
+                height: height,
+                child: const Center(child: CircularProgressIndicator()),
+              ),
+              errorWidget: (_, __, ___) => SizedBox(
+                width: width ?? 160,
+                height: height,
+                child: const Icon(Icons.broken_image, size: 48),
+              ),
+            ),
     );
   }
 
@@ -621,55 +684,7 @@ class _DetailPageState extends State<DetailPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // 文字区支持**自由选中**：长按选中一个词，再拖两端手柄扩到任意长度，
-          // 松手弹出「复制」；桌面端可直接鼠标拖选。片名 / 年份地区 / 导演 /
-          // 演员 / 简介都在可选中范围内。
-          //
-          // 有两个按钮留在 SelectionArea 外面：选择手势（长按拖动）和按钮点击
-          // 需要在手势竞技场里抢，混在一起容易出现「长按按钮变成选文字」。
-          SelectionArea(
-            contextMenuBuilder: _buildSelectionToolbar,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  detail.name,
-                  style: const TextStyle(
-                      fontSize: 20, fontWeight: FontWeight.w600),
-                ),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  children: [
-                    for (final text in [
-                      detail.area,
-                      detail.lang,
-                      detail.type,
-                      detail.year,
-                      detail.note,
-                    ])
-                      if (text.isNotEmpty) Text(text),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                if (detail.director.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 6),
-                    child: Text('导演: ${detail.director}'),
-                  ),
-                if (detail.actor.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 6),
-                    child: Text('演员: ${detail.actor}'),
-                  ),
-                if (detail.des.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 6),
-                    child: Text('简介: ${detail.des}'),
-                  ),
-              ],
-            ),
-          ),
+          _buildDetailText(detail),
           const SizedBox(height: 16),
           if (_lines.length > 1) ...[
             _buildLineBar(),
@@ -704,6 +719,142 @@ class _DetailPageState extends State<DetailPage> {
               icon: const Icon(Icons.copy_all_outlined, size: 18),
               label: const Text('复制播放地址'),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 片名 / 年份地区 / 导演 / 演员 / 简介。长按可自由选中复制，
+  /// 桌面端可直接鼠标拖选。
+  ///
+  /// 按钮不放进 SelectionArea：选择手势（长按拖动）和按钮点击要在手势竞技场里
+  /// 抢，混在一起容易出现「长按按钮变成选文字」。
+  Widget _buildDetailText(VideoDetail detail) {
+    return SelectionArea(
+      contextMenuBuilder: _buildSelectionToolbar,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            detail.name,
+            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            children: [
+              for (final text in [
+                detail.area,
+                detail.lang,
+                detail.type,
+                detail.year,
+                detail.note,
+              ])
+                if (text.isNotEmpty) Text(text),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (detail.director.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text('导演: ${detail.director}'),
+            ),
+          if (detail.actor.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text('演员: ${detail.actor}'),
+            ),
+          if (detail.des.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text('简介: ${detail.des}'),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// 宽屏右侧信息卡：四角圆角浮起，操作放卡片内部。
+  ///
+  /// 窄屏那套「按钮压在卡片上沿」在宽屏没意义 —— 右边本来就是一张独立卡片，
+  /// 操作直接排在卡片顶部更自然，也不会和返回键、左侧海报抢位置。
+  Widget _buildWideInfoCard(VideoDetail detail) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final starred = context.watch<AppState>().isStarred(_recordKey);
+    return Container(
+      decoration: BoxDecoration(
+        color: isDark ? AppColors.darkBg : Colors.white,
+        borderRadius: BorderRadius.circular(24),
+        boxShadow: const [
+          BoxShadow(color: Color(0x33000000), blurRadius: 18),
+        ],
+      ),
+      padding: const EdgeInsets.fromLTRB(26, 20, 26, 26),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // 顶部操作区：播放方式切换 + 收藏 + 绿色播放
+          Row(
+            children: [
+              const Spacer(),
+              _buildPlayModeToggle(isDark: isDark),
+              const SizedBox(width: 10),
+              _actionButton(
+                icon: starred ? Icons.star : Icons.star_border,
+                color: starred
+                    ? const Color(0xFFFF4445)
+                    : (isDark ? Colors.white70 : const Color(0xFF606266)),
+                onTap: _toggleStar,
+              ),
+              const SizedBox(width: 14),
+              _actionButton(
+                icon: Icons.play_circle_filled,
+                color: const Color(0xFF6DD143),
+                size: 54,
+                onTap: _onPlayTap,
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          _buildDetailText(detail),
+          const SizedBox(height: 16),
+          if (_lines.length > 1) ...[
+            _buildLineBar(),
+            const SizedBox(height: 14),
+          ],
+          const Divider(height: 1),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: _onPlayTap,
+                  icon: const Icon(Icons.play_arrow),
+                  label: Text(_playList.length > 1
+                      ? '播放（共 ${_playList.length} 集）'
+                      : '立即播放'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              OutlinedButton.icon(
+                onPressed: _onExternalPlayTap,
+                icon: const Icon(Icons.open_in_new, size: 18),
+                label: const Text('外部播放'),
+              ),
+              const SizedBox(width: 10),
+              Tooltip(
+                message: '复制播放地址',
+                child: OutlinedButton(
+                  onPressed: _onCopyUrl,
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    minimumSize: const Size(0, 40),
+                  ),
+                  child: const Icon(Icons.copy_all_outlined, size: 18),
+                ),
+              ),
+            ],
           ),
         ],
       ),
