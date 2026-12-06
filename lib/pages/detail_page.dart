@@ -16,7 +16,6 @@ import '../utils/image_cache.dart';
 import '../utils/poster_ratio.dart';
 import '../utils/toast.dart';
 import '../widgets/common_widgets.dart';
-import '../widgets/video_card.dart';
 import 'play_page.dart';
 
 /// 详情页：海报 + 信息 + 收藏 + 选集播放
@@ -57,20 +56,6 @@ class _DetailPageState extends State<DetailPage> {
 
   /// 本次横向滑动的累计位移，手指抬起时据此判断是「切换」还是「误触」。
   double _lineDragDx = 0;
-
-  /// 宽屏简介是否已展开。收起时只显示 4 行 —— 长简介会把线路和按钮挤到
-  /// 一屏之外，用户想点播放还得先滚动。
-  bool _descExpanded = false;
-
-  /// 宽屏剧集是否已展开全部。收起时只铺前 [_episodePreviewCount] 集：
-  /// 几百集的剧全铺出来，线路区会变成一面墙，按钮又被挤到屏幕外。
-  bool _episodeExpanded = false;
-
-  static const int _episodePreviewCount = 24;
-
-  /// 同站同类推荐（宽屏底部横排）。
-  List<Video> _related = const <Video>[];
-  bool _relatedLoading = false;
 
   @override
   void initState() {
@@ -124,31 +109,6 @@ class _DetailPageState extends State<DetailPage> {
     stream.addListener(listener);
   }
 
-  /// 拉同站同类的片子当「同类推荐」。
-  ///
-  /// 用详情里带的 `tid`（源站分类 id）请求列表第一页，比按片名搜索准得多：
-  /// 搜索会被副标题、标点干扰，还容易命中别的语言版本。
-  Future<void> _loadRelated(VideoDetail detail) async {
-    final tid = detail.tid;
-    final site = context.read<AppState>().siteOf(widget.siteKey);
-    if (site == null || tid.isEmpty) return;
-    setState(() => _relatedLoading = true);
-    try {
-      final list = await HttpService.instance.fetchList(site, tid: tid, pg: 1);
-      if (!mounted) return;
-      setState(() {
-        _related = list
-            .where((v) => v.id != detail.id && v.name.isNotEmpty)
-            .take(14)
-            .toList();
-        _relatedLoading = false;
-      });
-    } catch (_) {
-      // 推荐是锦上添花，拉不到就当没有，不弹错误打扰用户
-      if (mounted) setState(() => _relatedLoading = false);
-    }
-  }
-
   String get _recordKey => '${widget.siteKey}-${widget.videoId}';
 
   Future<void> _load() async {
@@ -188,8 +148,6 @@ class _DetailPageState extends State<DetailPage> {
       // 海报框要按真实比例摆，这里把比例量出来（图片已在列表里缓存过时
       // 几乎瞬间返回，不会额外占带宽）。
       _probePosterRatio(detail?.pic ?? '');
-      // 同站同类推荐：有 tid 才拉得到，没有就整块不出现
-      if (detail != null) unawaited(_loadRelated(detail));
       // 收藏 / 历史条目没存播放地址，从那里点「外部播放」跳进来，
       // 详情加载好后直接弹选集，省掉再点一次「外部播放」按钮。
       if (widget.autoExternal && _playList.isNotEmpty) {
@@ -257,8 +215,6 @@ class _DetailPageState extends State<DetailPage> {
     setState(() {
       _lineIndex = index;
       _playList = _buildPlayList(detail, widget.siteKey, widget.videoId);
-      // 换了线路就是另一套集数，展开状态跟着归零，不然新线路一进来就铺几百集
-      _episodeExpanded = false;
     });
     _revealLine(index);
   }
@@ -400,26 +356,6 @@ class _DetailPageState extends State<DetailPage> {
       return;
     }
     _showPlayPicker(external: external);
-  }
-
-  /// 宽屏用：剧集网格里点某一集，直接按「内部 / 外部播放」开关打开，
-  /// 不再走底部选集面板 —— 网格就摆在右栏，弹面板纯属多一步。
-  void _playItem(PlayItem item) {
-    final external = context.read<AppState>().config.detailPlayExternal;
-    if (external) {
-      unawaited(_openExternal(item));
-    } else {
-      _openPlay(item);
-    }
-  }
-
-  /// 宽屏的绿色播放按钮：直接播当前线路第一集（选集靠下面的网格）。
-  void _playFirst() {
-    if (_playList.isEmpty) {
-      showToast(context, '没有解析到可播放地址', success: false);
-      return;
-    }
-    _playItem(_playList.first);
   }
 
   /// 用外部播放器打开：与内置播放一样先选集，再交给系统选择器
@@ -874,79 +810,48 @@ class _DetailPageState extends State<DetailPage> {
   ///
   /// 按钮不放进 SelectionArea：选择手势（长按拖动）和按钮点击要在手势竞技场里
   /// 抢，混在一起容易出现「长按按钮变成选文字」。
-  Widget _buildDetailText(VideoDetail detail, {bool collapsible = false}) {
-    // 4 行大约 110 字，按字数粗判要不要给「展开」。宽屏信息卡宽度会变，
-    // 这个阈值只能近似 —— 宁可多给一个按钮，也别让长简介没入口。
-    final canFold = collapsible && detail.des.runes.length > 110;
-    final folded = canFold && !_descExpanded;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SelectionArea(
-          contextMenuBuilder: _buildSelectionToolbar,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+  Widget _buildDetailText(VideoDetail detail) {
+    return SelectionArea(
+      contextMenuBuilder: _buildSelectionToolbar,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            detail.name,
+            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
             children: [
-              Text(
-                detail.name,
-                style:
-                    const TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
-              ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 8,
-                children: [
-                  for (final text in [
-                    detail.area,
-                    detail.lang,
-                    detail.type,
-                    detail.year,
-                    detail.note,
-                  ])
-                    if (text.isNotEmpty) Text(text),
-                ],
-              ),
-              const SizedBox(height: 12),
-              if (detail.director.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: Text('导演: ${detail.director}'),
-                ),
-              if (detail.actor.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: Text('演员: ${detail.actor}'),
-                ),
-              if (detail.des.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 6),
-                  child: Text(
-                    '简介: ${detail.des}',
-                    maxLines: folded ? 4 : null,
-                    overflow: folded ? TextOverflow.ellipsis : null,
-                  ),
-                ),
+              for (final text in [
+                detail.area,
+                detail.lang,
+                detail.type,
+                detail.year,
+                detail.note,
+              ])
+                if (text.isNotEmpty) Text(text),
             ],
           ),
-        ),
-        // 「展开」放在 SelectionArea 外面：长按拖动选文字和按钮点击要在
-        // 手势竞技场里抢，混在一起容易变成「长按按钮开始选字」。
-        if (canFold)
-          TextButton(
-            onPressed: () => setState(() => _descExpanded = !_descExpanded),
-            style: TextButton.styleFrom(
-              padding: EdgeInsets.zero,
-              minimumSize: const Size(0, 28),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              alignment: Alignment.centerLeft,
-              visualDensity: VisualDensity.compact,
+          const SizedBox(height: 12),
+          if (detail.director.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text('导演: ${detail.director}'),
             ),
-            child: Text(
-              _descExpanded ? '收起简介' : '展开全部简介',
-              style: const TextStyle(fontSize: 12),
+          if (detail.actor.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text('演员: ${detail.actor}'),
             ),
-          ),
-      ],
+          if (detail.des.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text('简介: ${detail.des}'),
+            ),
+        ],
+      ),
     );
   }
 
@@ -987,22 +892,24 @@ class _DetailPageState extends State<DetailPage> {
                 icon: Icons.play_circle_filled,
                 color: const Color(0xFF6DD143),
                 size: 54,
-                // 宽屏右栏已经有集数网格，按钮直接播第一集，不再弹选集面板
-                onTap: _playFirst,
+                onTap: _onPlayTap,
               ),
             ],
           ),
           const SizedBox(height: 4),
-          _buildDetailText(detail, collapsible: true),
+          _buildDetailText(detail),
           const SizedBox(height: 16),
-          _buildWideEpisodes(),
+          if (_lines.length > 1) ...[
+            _buildLineBar(),
+            const SizedBox(height: 14),
+          ],
           const Divider(height: 1),
           const SizedBox(height: 14),
           Row(
             children: [
               Expanded(
                 child: FilledButton.icon(
-                  onPressed: _playFirst,
+                  onPressed: _onPlayTap,
                   icon: const Icon(Icons.play_arrow),
                   label: Text(_playList.length > 1
                       ? '播放（共 ${_playList.length} 集）'
@@ -1029,277 +936,7 @@ class _DetailPageState extends State<DetailPage> {
               ),
             ],
           ),
-          _buildRelatedSection(),
         ],
-      ),
-    );
-  }
-
-  /// 宽屏的「线路 + 剧集」区：线路竖排在左，集数网格在右。
-  ///
-  /// 聚合站一部片子十几条线路，横着排只能靠滑、扫不全；竖排一列一眼看完。
-  /// 集数默认只铺前 [_episodePreviewCount] 集，剩下的点「显示全部」——
-  /// 几百集全铺开会把播放按钮挤出屏幕，反而更难用。
-  Widget _buildWideEpisodes() {
-    final total = _playList.length;
-    if (total == 0) {
-      return const Padding(
-        padding: EdgeInsets.only(top: 4),
-        child: Text('没有解析到可播放地址', style: TextStyle(fontSize: 12.5)),
-      );
-    }
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final subColor = isDark ? Colors.white70 : const Color(0xFF606266);
-    final multiLine = _lines.length > 1;
-    final showAll = _episodeExpanded || total <= _episodePreviewCount;
-    final count = showAll ? total : _episodePreviewCount;
-    final lineName = (_lineIndex >= 0 && _lineIndex < _lines.length)
-        ? _lines[_lineIndex].name
-        : '';
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                lineName.isEmpty ? '选集（$total 集）' : '选集 · $lineName（$total 集）',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12,
-                  color: subColor.withValues(alpha: 0.9),
-                ),
-              ),
-            ),
-            if (!showAll)
-              Text(
-                '仅显示前 $count 集',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: subColor.withValues(alpha: 0.65),
-                ),
-              ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (multiLine) ...[
-              SizedBox(
-                width: 116,
-                child: ConstrainedBox(
-                  // 线路一多就超高，给个上限让它自己滚，别把整张卡片顶长
-                  constraints: const BoxConstraints(maxHeight: 244),
-                  child: SingleChildScrollView(
-                    child: Column(
-                      children: [
-                        for (var i = 0; i < _lines.length; i++) ...[
-                          if (i > 0) const SizedBox(height: 6),
-                          _buildWideLineTile(i),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 14),
-            ],
-            Expanded(
-              child: LayoutBuilder(
-                builder: (context, box) {
-                  // 一格约 66px 起步：窗口再宽也不会把集数拉成一条细长条
-                  final cols = (box.maxWidth / 66).floor().clamp(4, 10);
-                  return GridView.builder(
-                    shrinkWrap: true,
-                    physics: const NeverScrollableScrollPhysics(),
-                    padding: EdgeInsets.zero,
-                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: cols,
-                      crossAxisSpacing: 8,
-                      mainAxisSpacing: 8,
-                      childAspectRatio: 2.2,
-                    ),
-                    itemCount: count,
-                    itemBuilder: (context, i) => _buildEpisodeTile(i),
-                  );
-                },
-              ),
-            ),
-          ],
-        ),
-        if (!showAll)
-          Align(
-            alignment: Alignment.centerLeft,
-            child: TextButton(
-              onPressed: () => setState(() => _episodeExpanded = true),
-              style: TextButton.styleFrom(
-                padding: EdgeInsets.zero,
-                minimumSize: const Size(0, 30),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                visualDensity: VisualDensity.compact,
-              ),
-              child: Text(
-                '显示全部 $total 集',
-                style: const TextStyle(fontSize: 12),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-
-  /// 宽屏左侧的线路条目（竖排）：名字 + 集数两行，选中整块高亮。
-  Widget _buildWideLineTile(int index) {
-    final line = _lines[index];
-    final selected = index == _lineIndex;
-    final accent = Theme.of(context).colorScheme.primary;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final subColor = isDark ? Colors.white70 : const Color(0xFF606266);
-    return InkWell(
-      // 当前线路再点一次没有意义，只是空转重建列表
-      onTap: selected ? null : () => _selectLine(index),
-      borderRadius: BorderRadius.circular(10),
-      child: Container(
-        width: double.infinity,
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
-        decoration: BoxDecoration(
-          color: selected ? accent : Colors.transparent,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(
-            color: selected ? accent : Theme.of(context).dividerColor,
-          ),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              line.name,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                color: selected ? Colors.white : null,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-              ),
-            ),
-            const SizedBox(height: 1),
-            Text(
-              '${line.length} 集',
-              style: TextStyle(
-                fontSize: 10.5,
-                color: selected
-                    ? Colors.white70
-                    : subColor.withValues(alpha: 0.7),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildEpisodeTile(int index) {
-    final item = _playList[index];
-    return OutlinedButton(
-      onPressed: () => _playItem(item),
-      style: OutlinedButton.styleFrom(
-        padding: const EdgeInsets.symmetric(horizontal: 4),
-        minimumSize: const Size(0, 30),
-        visualDensity: VisualDensity.compact,
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        textStyle: const TextStyle(fontSize: 12),
-      ),
-      child: Text(
-        item.label,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
-    );
-  }
-
-  /// 宽屏底部的同站同类推荐：横排一列小海报，点开直接进对应详情。
-  ///
-  /// 拉不到（源站没有 tid、请求失败）就整块不出现，不留一个空标题。
-  Widget _buildRelatedSection() {
-    if (_related.isEmpty && !_relatedLoading) return const SizedBox.shrink();
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const SizedBox(height: 18),
-        const Divider(height: 1),
-        const SizedBox(height: 14),
-        Row(
-          children: [
-            const Text(
-              '同类推荐',
-              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-            ),
-            const Spacer(),
-            if (_relatedLoading)
-              const SizedBox(
-                width: 12,
-                height: 12,
-                child: CircularProgressIndicator(strokeWidth: 1.5),
-              ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        SizedBox(
-          height: 198,
-          child: ListView.separated(
-            scrollDirection: Axis.horizontal,
-            itemCount: _related.length,
-            separatorBuilder: (_, __) => const SizedBox(width: 10),
-            itemBuilder: (context, i) =>
-                _buildRelatedCard(_related[i], isDark: isDark),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildRelatedCard(Video video, {required bool isDark}) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: () {
-        Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (_) => DetailPage(
-              siteKey: widget.siteKey,
-              videoId: video.id,
-            ),
-          ),
-        );
-      },
-      child: SizedBox(
-        width: 104,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              // 小图统一 2:3 才排得齐，这里裁一点无所谓
-              child: AspectRatio(
-                aspectRatio: 2 / 3,
-                child: PosterCover(
-                  pic: video.pic,
-                  isDark: isDark,
-                  memCacheWidth: 240,
-                ),
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              video.name,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 11.5, height: 1.25),
-            ),
-          ],
-        ),
       ),
     );
   }
