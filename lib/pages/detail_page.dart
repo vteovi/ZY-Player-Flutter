@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -12,6 +13,7 @@ import '../services/http_service.dart';
 import '../services/system_control.dart';
 import '../utils/app_colors.dart';
 import '../utils/image_cache.dart';
+import '../utils/poster_ratio.dart';
 import '../utils/toast.dart';
 import '../widgets/common_widgets.dart';
 import 'play_page.dart';
@@ -58,7 +60,53 @@ class _DetailPageState extends State<DetailPage> {
   @override
   void initState() {
     super.initState();
+    // 海报框按图片真实比例算，比例是异步量出来的（首次多为「不知道」），
+    // 量到后这里重排一次，把 2:3 的占位纠正成真实比例。
+    PosterRatio.revision.addListener(_onPosterRatioChanged);
     _load();
+  }
+
+  @override
+  void dispose() {
+    PosterRatio.revision.removeListener(_onPosterRatioChanged);
+    super.dispose();
+  }
+
+  void _onPosterRatioChanged() {
+    if (!mounted) return;
+    final pic = _detail?.pic ?? '';
+    if (pic.isEmpty || PosterRatio.of(pic) == null) return;
+    setState(() {});
+  }
+
+  /// 等海报解码完，把「宽 / 高」记进 [PosterRatio]。
+  ///
+  /// 同一 URL 只探一次；失败也放开标记，下次进详情还能再试。
+  void _probePosterRatio(String pic) {
+    if (pic.isEmpty || PosterRatio.of(pic) != null) return;
+    if (!PosterRatio.beginProbe(pic)) return;
+    final stream = CachedNetworkImageProvider(pic, cacheManager: AppImageCache.instance)
+        .resolve(ImageConfiguration.empty);
+    late final ImageStreamListener listener;
+    var done = false;
+    void finish() {
+      if (done) return;
+      done = true;
+      PosterRatio.endProbe(pic);
+      // 图片已在缓存里时回调是同步发生的，此时不能直接移除自己
+      scheduleMicrotask(() => stream.removeListener(listener));
+    }
+
+    listener = ImageStreamListener(
+      (info, _) {
+        final w = info.image.width;
+        final h = info.image.height;
+        if (w > 0 && h > 0) PosterRatio.remember(pic, w / h);
+        finish();
+      },
+      onError: (_, __) => finish(),
+    );
+    stream.addListener(listener);
   }
 
   String get _recordKey => '${widget.siteKey}-${widget.videoId}';
@@ -97,6 +145,9 @@ class _DetailPageState extends State<DetailPage> {
         // 源站连通但没返回这条影片：多半是被下架 / 改版，给出比通用文案更准的提示
         _error = detail == null ? '源站未返回该影片的数据' : null;
       });
+      // 海报框要按真实比例摆，这里把比例量出来（图片已在列表里缓存过时
+      // 几乎瞬间返回，不会额外占带宽）。
+      _probePosterRatio(detail?.pic ?? '');
       // 收藏 / 历史条目没存播放地址，从那里点「外部播放」跳进来，
       // 详情加载好后直接弹选集，省掉再点一次「外部播放」按钮。
       if (widget.autoExternal && _playList.isNotEmpty) {
@@ -540,7 +591,12 @@ class _DetailPageState extends State<DetailPage> {
           child: Column(
             children: [
               SizedBox(height: size.height * 0.1),
-              _buildPosterCard(detail, height: size.height * 0.36),
+              _buildPosterCard(
+                detail,
+                // 单栏内容限宽 720，两侧各留一点空气
+                maxWidth: math.min(size.width, _narrowMaxWidth) - 24,
+                maxHeight: size.height * 0.36,
+              ),
               SizedBox(height: math.max(0, size.height * 0.08 - _actionLane)),
               _buildInfoSection(detail),
             ],
@@ -555,20 +611,24 @@ class _DetailPageState extends State<DetailPage> {
   /// 桌面窗口通常很宽很矮，单栏时海报占满一屏、想改线路还得往下滚。
   /// 拆成两栏后左边海报一直看得见，右边一屏内就能读完简介并点播放。
   Widget _buildWideBody(Size size, VideoDetail detail) {
-    // 先按宽度算出想要的尺寸，再按窗口高度收一次：矮窗口（比如把桌面端
-    // 拉成 1600×500）里海报若保持 2:3 会顶出屏幕底边、撑出溢出条纹。
+    // 左栏给固定宽度，海报再按自身比例在栏内居中 —— 这样右侧信息卡的宽度
+    // 不会因为这张海报是竖版还是横版而左右跳。
     final wantWidth = (size.width * 0.26).clamp(220.0, 360.0);
     final maxHeight = math.max(180.0, size.height - 76);
-    final posterHeight = math.min(wantWidth * 1.5, maxHeight);
-    final posterWidth = posterHeight / 1.5;
     return Padding(
       // 顶部让出返回按钮的位置，否则海报会压在它下面
       padding: const EdgeInsets.fromLTRB(32, 60, 32, 0),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _buildPosterCard(detail,
-              height: posterHeight, width: posterWidth),
+          SizedBox(
+            width: wantWidth,
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: _buildPosterCard(detail,
+                  maxWidth: wantWidth, maxHeight: maxHeight),
+            ),
+          ),
           const SizedBox(width: 28),
           Expanded(
             child: SingleChildScrollView(
@@ -583,40 +643,60 @@ class _DetailPageState extends State<DetailPage> {
 
   /// 海报卡片：白描边 + 投影，保持原来的视觉。
   ///
-  /// [height] 必填；[width] 不传时按图片自身比例（fitHeight），
-  /// 传了就按 2:3 的框裁切 —— 宽屏两栏高度得稳定，不能让海报高度随图变。
+  /// 尺寸按图片**真实比例**贴合到 `maxWidth × maxHeight` 里，不裁切：采集站的
+  /// 海报有竖版、方版、也有横版剧照，早先宽屏按 2:3 硬裁，人物和片名会被切掉
+  /// 一条。比例还没量出来时先按 [PosterRatio.fallback] 占位，量到后 `revision`
+  /// 通知重排一次。
   Widget _buildPosterCard(VideoDetail detail,
-      {required double height, double? width}) {
+      {required double maxWidth, required double maxHeight}) {
+    final box = _posterFitSize(detail.pic, maxWidth, maxHeight);
     return Container(
-      width: width,
+      width: box.width,
+      height: box.height,
       decoration: BoxDecoration(
+        color: Colors.black,
         border: Border.all(color: Colors.white, width: 3),
         boxShadow: const [
           BoxShadow(color: Color(0x55ACACAC), blurRadius: 20),
         ],
       ),
       child: detail.pic.isEmpty
-          ? SizedBox(width: width ?? 160, height: height)
+          ? const SizedBox.expand()
           : CachedNetworkImage(
               imageUrl: detail.pic,
               cacheManager: AppImageCache.instance,
-              width: width,
-              height: height,
-              fit: width == null ? BoxFit.fitHeight : BoxFit.cover,
+              width: box.width,
+              height: box.height,
+              // 框的比例就是图片比例，cover 与 contain 结果一样；用 contain
+              // 图的是万一比例还没量准，最多留边，绝不会切掉画面。
+              fit: BoxFit.contain,
               // 详情大图是焦点图，给到 600px 宽解码，清晰又不浪费内存
               memCacheWidth: 600,
-              placeholder: (_, __) => SizedBox(
-                width: width ?? 160,
-                height: height,
-                child: const Center(child: CircularProgressIndicator()),
+              placeholder: (_, __) => const Center(
+                child: SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
               ),
-              errorWidget: (_, __, ___) => SizedBox(
-                width: width ?? 160,
-                height: height,
-                child: const Icon(Icons.broken_image, size: 48),
+              errorWidget: (_, __, ___) => const Center(
+                child: Icon(Icons.broken_image, size: 40, color: Colors.white70),
               ),
             ),
     );
+  }
+
+  /// 把海报按真实比例贴合到给定框内，返回实际绘制尺寸（宽 / 高）。
+  static Size _posterFitSize(String pic, double maxWidth, double maxHeight) {
+    final ratio = PosterRatio.ofOrFallback(pic); // 宽 / 高
+    var w = maxWidth;
+    var h = w / ratio;
+    // 超高海报（1:2 以上）会把高度顶爆，改成按高度封顶、宽度反推
+    if (h > maxHeight) {
+      h = maxHeight;
+      w = h * ratio;
+    }
+    return Size(w, h);
   }
 
   /// 悬浮按钮（收藏 / 播放）所需的上方透明空间高度。
