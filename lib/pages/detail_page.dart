@@ -292,11 +292,19 @@ class _DetailPageState extends State<DetailPage> {
       showToast(context, '没有解析到可播放地址', success: false);
       return;
     }
+    // 绿色播放按钮交给内置播放页还是外部播放器，由收藏左边的切换按钮决定，
+    // 选择存在 config 里、全局生效。外部播放同样先选集，只是把选中的地址
+    // 交给系统 / 指定播放器，而不是自己起播放页。
+    final external = context.read<AppState>().config.detailPlayExternal;
     if (_playList.length == 1) {
-      _openPlay(_playList.first);
+      if (external) {
+        await _openExternal(_playList.first);
+      } else {
+        _openPlay(_playList.first);
+      }
       return;
     }
-    _showPlayPicker();
+    _showPlayPicker(external: external);
   }
 
   /// 用外部播放器打开：与内置播放一样先选集，再交给系统选择器
@@ -566,6 +574,12 @@ class _DetailPageState extends State<DetailPage> {
           padding: const EdgeInsets.only(top: _actionLane),
           child: _buildInfoCard(detail),
         ),
+        // 播放方式切换：决定绿色播放按钮走内置播放页还是外部播放器
+        Positioned(
+          top: _actionLane - 20,
+          right: 174,
+          child: _buildPlayModeToggle(isDark: isDark),
+        ),
         // 收藏：圆心落在卡片上沿（原设计的 top:-28 换算而来）
         Positioned(
           top: _actionLane - 28,
@@ -801,6 +815,66 @@ class _DetailPageState extends State<DetailPage> {
     return AdaptiveTextSelectionToolbar.buttonItems(
       anchors: state.contextMenuAnchors,
       buttonItems: items,
+    );
+  }
+
+  /// 播放方式切换：决定绿色播放按钮走内置播放页还是外部播放器。
+  ///
+  /// 做成带字的胶囊而不是纯图标圆点：这个位置已经压着收藏和播放两个圆按钮，
+  /// 再加一个无字圆点没人猜得出是干什么的。切到外部播放时整枚变橙色，
+  /// 一眼能看出「绿色按钮现在不再等于内置播放」。
+  Widget _buildPlayModeToggle({required bool isDark}) {
+    final external = context.watch<AppState>().config.detailPlayExternal;
+    final fg = external
+        ? const Color(0xFFFF8F1F)
+        : (isDark ? Colors.white70 : const Color(0xFF606266));
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () async {
+        final next = !external;
+        // 先落盘再提示：设置页 / 备份恢复都读 config，切完就算这次不播也记住
+        await context.read<AppState>().setDetailPlayExternal(next);
+        if (!mounted) return;
+        showToast(
+          context,
+          next ? '绿色按钮将用外部播放器打开' : '绿色按钮将用内置播放器打开',
+        );
+      },
+      child: Container(
+        height: 34,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          color: isDark ? AppColors.darkBg : Colors.white,
+          borderRadius: BorderRadius.circular(17),
+          border: Border.all(
+            color: external
+                ? const Color(0xFFFF8F1F).withValues(alpha: 0.55)
+                : (isDark ? Colors.white24 : const Color(0xFFF8F8F8)),
+          ),
+          boxShadow: const [
+            BoxShadow(color: Color(0x22000000), blurRadius: 6),
+          ],
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              external ? Icons.open_in_new : Icons.smartphone,
+              size: 15,
+              color: fg,
+            ),
+            const SizedBox(width: 4),
+            Text(
+              external ? '外部播放' : '内部播放',
+              style: TextStyle(
+                fontSize: 11.5,
+                color: fg,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 

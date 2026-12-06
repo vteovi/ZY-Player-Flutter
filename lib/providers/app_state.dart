@@ -422,6 +422,15 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 详情页绿色播放按钮改走外部播放器（true）还是内置播放页（false）。
+  /// 切换后立即落盘，下次进任何详情页都按这个来。
+  Future<void> setDetailPlayExternal(bool value) async {
+    if (_config.detailPlayExternal == value) return;
+    _config = _config.copyWith(detailPlayExternal: value);
+    await ZyDatabase.instance.put(DbNames.setting, _config.toJson());
+    notifyListeners();
+  }
+
   /// 字幕字号档位（0 小 / 1 标准 / 2 大 / 3 特大）。
   Future<void> setSubtitleSize(int size) async {
     final next = size.clamp(0, 3);

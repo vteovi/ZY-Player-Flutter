@@ -502,6 +502,11 @@ class AppConfig {
   /// 之前选的是谁，方便重新选择。
   final String externalPlayerLabel;
 
+  /// 详情页绿色播放按钮走哪条路：false = 内置播放页，true = 外部播放器。
+  /// 由详情页收藏按钮左边的切换按钮控制，切换后一直记住。
+  /// 不影响「外部播放」那个独立按钮，它始终走外部播放。
+  final bool detailPlayExternal;
+
   /// 字幕字号档位：0 小 / 1 标准 / 2 大 / 3 特大。
   /// 播放页按画面短边的比例换算成实际字号，横竖屏、半屏、小窗都协调。
   final int subtitleSize;
@@ -534,6 +539,7 @@ class AppConfig {
     this.externalPlayerPath = '',
     this.externalPlayerPackage = '',
     this.externalPlayerLabel = '',
+    this.detailPlayExternal = false,
     this.subtitleSize = 1,
     this.subtitleSource = 'xunlei',
     this.subtitleLanguage = 'chi',
@@ -566,6 +572,8 @@ class AppConfig {
       externalPlayerPath: (json['externalPlayerPath'] ?? '').toString(),
       externalPlayerPackage: (json['externalPlayerPackage'] ?? '').toString(),
       externalPlayerLabel: (json['externalPlayerLabel'] ?? '').toString(),
+      detailPlayExternal: json['detailPlayExternal'] == true ||
+          json['detailPlayExternal'].toString() == 'true',
       subtitleSize: () {
         final size = json['subtitleSize'];
         final value = size is num ? size.toInt() : int.tryParse('$size') ?? 1;
@@ -601,6 +609,7 @@ class AppConfig {
         'externalPlayerPath': externalPlayerPath,
         'externalPlayerPackage': externalPlayerPackage,
         'externalPlayerLabel': externalPlayerLabel,
+        'detailPlayExternal': detailPlayExternal,
         'subtitleSize': subtitleSize,
         'subtitleSource': subtitleSource,
         'subtitleLanguage': subtitleLanguage,
@@ -622,6 +631,7 @@ class AppConfig {
     String? externalPlayerPath,
     String? externalPlayerPackage,
     String? externalPlayerLabel,
+    bool? detailPlayExternal,
     int? subtitleSize,
     String? subtitleSource,
     String? subtitleLanguage,
@@ -645,6 +655,7 @@ class AppConfig {
         externalPlayerPackage:
             externalPlayerPackage ?? this.externalPlayerPackage,
         externalPlayerLabel: externalPlayerLabel ?? this.externalPlayerLabel,
+        detailPlayExternal: detailPlayExternal ?? this.detailPlayExternal,
         subtitleSize: subtitleSize ?? this.subtitleSize,
         subtitleSource: subtitleSource ?? this.subtitleSource,
         subtitleLanguage: subtitleLanguage ?? this.subtitleLanguage,
