@@ -24,7 +24,15 @@ Future<void> main() async {
     // 那两个参数不是画布裁剪，而是要求 libmdk 把每一帧缩放到目标尺寸，多出一道
     // 逐帧缩放工序，比原来「整张纹理交给 Flutter 缩一次」更贵。
     // 想省带宽只能换播放器（media_kit/mpv 有 display-resample），不能靠这里。
-    fvp.registerWith(options: {'platforms': ['windows']});
+    fvp.registerWith(options: {
+      'platforms': ['windows'],
+      // ⚠️ MDK 默认缓冲区间是 [1000, 4000] ms（见 mdk-sdk Player-APIs：
+      // maxMs 默认 4000，文档原话「建议设大，不影响延迟」）。采集站的 m3u8
+      // 常见 2 秒一片，4 秒上限只装得下两片，网速稍有波动就会在**分片边界**
+      // 等下载 —— 表现就是每隔两秒卡一下、画面不显示加载、卡完继续播。
+      // 把上限放到 20 秒让它提前预取；minMs 保持 2 秒，起播不至于等太久。
+      'player': {'buffer': '2000+20000'},
+    });
     // 封面缓存（flutter_cache_manager）底层 sqflite 官方无 Windows 实现，
     // 切到 FFI（sqlite3）工厂。
     sqfliteFfiInit();

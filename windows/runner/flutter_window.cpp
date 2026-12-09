@@ -1,6 +1,7 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -123,6 +124,12 @@ bool FlutterWindow::OnCreate() {
           Win32Window::Trace("channel window.exitFullscreen");
           this->ExitFullscreen();
           result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "getAppVersion") {
+          // Version string is injected at configure time from pubspec.yaml
+          // (FLUTTER_VERSION, see runner/CMakeLists.txt), e.g. "1.62.5+280".
+          // Android reads it from PackageManager; the desktop build has no
+          // package manager, so this channel is the only source of truth.
+          result->Success(flutter::EncodableValue(std::string(FLUTTER_VERSION)));
         } else {
           result->NotImplemented();
         }

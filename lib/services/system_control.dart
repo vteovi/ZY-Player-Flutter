@@ -23,6 +23,10 @@ class SystemControl {
 
   static const MethodChannel _channel = MethodChannel('com.zy.player/system');
 
+  /// 桌面端的窗口通道（全屏 / 画中画 / 版本号），与 `com.zy.player/window` 对应。
+  static const MethodChannel _windowChannel =
+      MethodChannel('com.zy.player/window');
+
   /// 当前亮度，0.0 ~ 1.0。读不到时返回 0.5。
   static Future<double> brightness() async {
     try {
@@ -278,7 +282,15 @@ class SystemControl {
   /// 走原生 `PackageManager` 而不是 `package_info_plus`：
   /// 版本更新的比较基准是**已安装包**的 versionCode，只能从系统取，
   /// 写死在 Dart 里会随版本号同步遗漏而出错。
+  ///
+  /// Windows 没有包管理器，版本号由 runner 在编译期注入（`FLUTTER_VERSION`），
+  /// 经 `com.zy.player/window` 的 `getAppVersion` 返回，格式 `1.62.5+280`。
   static Future<String> appVersionName() async {
+    if (Platform.isWindows) {
+      final full = await _desktopVersion();
+      if (full.isEmpty) return '';
+      return full.split('+').first;
+    }
     if (!Platform.isAndroid) return '';
     try {
       return await _channel.invokeMethod<String>('getAppVersionName') ?? '';
@@ -289,11 +301,26 @@ class SystemControl {
 
   /// 当前安装包的 versionCode。读不到返回 0。
   static Future<int> appVersionCode() async {
+    if (Platform.isWindows) {
+      final full = await _desktopVersion();
+      final parts = full.split('+');
+      if (parts.length < 2) return 0;
+      return int.tryParse(parts[1]) ?? 0;
+    }
     if (!Platform.isAndroid) return 0;
     try {
       return await _channel.invokeMethod<int>('getAppVersionCode') ?? 0;
     } catch (_) {
       return 0;
+    }
+  }
+
+  /// 桌面端完整版本号（`1.62.5+280`），读不到返回空串。
+  static Future<String> _desktopVersion() async {
+    try {
+      return await _windowChannel.invokeMethod<String>('getAppVersion') ?? '';
+    } catch (_) {
+      return '';
     }
   }
 
