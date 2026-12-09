@@ -364,8 +364,13 @@ class FilmPageState extends State<FilmPage>
         _bootSiteKey = null;
       }
     });
-    await _loadClasses();
-    if (mounted) setState(() => _loading = false);
+    // 兜住任何意外：`_loading` 一旦永久停在 true，首页就永远挂在骨架屏上，
+    // 而骨架屏的 shimmer 是无限循环动画 —— 会给整台机器持续制造帧和 CPU 占用。
+    try {
+      await _loadClasses();
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
   }
 
   Future<void> _loadClasses() async {
@@ -510,8 +515,12 @@ class FilmPageState extends State<FilmPage>
       _site = picked;
       _recordCounts.clear();
     });
-    await _loadClasses();
-    if (mounted) setState(() => _loading = false);
+    // 换源同理会一直转：用 finally 保证骨架屏一定能退出
+    try {
+      await _loadClasses();
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
   }
 
   /// 进「源管理」导入 / 添加视频源，回来后重新载入首页。

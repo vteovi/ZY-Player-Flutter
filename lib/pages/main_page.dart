@@ -200,9 +200,21 @@ class _MainPageState extends State<MainPage> {
     final merge = context.select<AppState, bool>((s) => s.config.mergeRecords);
     final isWide = MediaQuery.of(context).size.width >= _wideThreshold;
     final selected = _indexOf(_slot, merge);
+    final pages = _pages(merge);
+    // ⚠️ 必须给隐藏分栏关掉 ticker。`IndexedStack` 只画当前那一页，但**所有**
+    // children 都留在树里、各自的 Ticker 照常跑：首页那个骨架屏 shimmer 是
+    // `AnimationController..repeat()`，只要某个分栏一直停在加载态（比如换了个
+    // 取不到数据的源），你人在「设置」页时它仍在每帧重建、每帧重绘。
+    //
+    // 表现就是：随便哪一页都有节奏地卡、CPU 在 2% 和 18% 之间来回跳，切个源
+    // 数据加载好了就突然一切正常（用户实测原话）。TickerMode 只是静音 ticker，
+    // 动画不会被销毁，切回该分栏会从原来的相位继续。
     final body = IndexedStack(
       index: selected,
-      children: _pages(merge),
+      children: [
+        for (var i = 0; i < pages.length; i++)
+          TickerMode(enabled: i == selected, child: pages[i]),
+      ],
     );
     return PopScope(
       // 根路由始终拦下系统返回，改由 `_onBackPressed` 决定是切回首页还是退出
