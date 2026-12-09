@@ -18,7 +18,21 @@ Future<void> main() async {
   if (Platform.isWindows) {
     // Windows 桌面播放：fvp（内置 FFmpeg，支持 HLS/m3u8）实现 video_player
     // 平台接口；仅注册 Windows，Android 仍走 fork 的 ExoPlayer 实现。
-    fvp.registerWith(options: {'platforms': ['windows']});
+    //
+    // ⚠️ 纹理尺寸必须封顶。fvp 默认按**视频原始分辨率**建 D3D11 共享纹理：
+    // 采集站动辄 4K / 高码率，等于每出一帧就把一整张 3840×2160 交给 Flutter
+    // 合成一次，再缩到几百像素的窗口里显示 —— GPU 带宽全花在「搬大图」上，
+    // 表现就是一跳一跳地卡（安卓那侧是 ExoPlayer 直接喂 Surface，没这一步，
+    // 所以同一个源手机上顺）。
+    // 封顶到屏幕物理像素不影响画质：显示区域本来就没有更多像素。
+    final screen = WidgetsBinding.instance.platformDispatcher.implicitView?.physicalSize;
+    final capWide = screen != null && screen.width >= 320;
+    final capHigh = screen != null && screen.height >= 320;
+    fvp.registerWith(options: {
+      'platforms': ['windows'],
+      if (capWide) 'maxWidth': screen.width.round(),
+      if (capHigh) 'maxHeight': screen.height.round(),
+    });
     // 封面缓存（flutter_cache_manager）底层 sqflite 官方无 Windows 实现，
     // 切到 FFI（sqlite3）工厂。
     sqfliteFfiInit();
