@@ -188,6 +188,20 @@ class _PlayPageState extends State<PlayPage> {
   /// 轮询 position 是否已到达目标（只在跳转期间跑，结束即取消）
   Timer? _seekPoll;
 
+  /// 播放器自己上报的缓冲状态（起播 / 跳转 / 网络等数据）。见 [_syncBuffering]。
+  bool _buffering = false;
+
+  /// 缓冲状态的 250ms 防抖计时器
+  Timer? _bufferShowTimer;
+
+  /// 画面中央是否该显示加载转圈。
+  ///
+  /// 两路信号取「或」：[_buffering] 是播放器说「我在等数据」，[_seekBusy] 是
+  /// 「我们主动跳了，等画面」。后者用于播放器不老老实实上报缓冲的平台（fvp），
+  /// 前者覆盖所有非跳转类的等待 —— 少任何一路都会留下「画面定住但没有任何
+  /// 提示」的空档，那正是「软件是不是卡死了」的错觉来源。
+  bool get _busyIndicator => _buffering || _seekBusy;
+
   /// seek 预览目标进度（0~1），用于 HUD 显示
   double _seekPreviewFraction = 0;
 
@@ -404,6 +418,7 @@ class _PlayPageState extends State<PlayPage> {
     _hideTimer?.cancel();
     _seekPoll?.cancel();
     _seekShowTimer?.cancel();
+    _bufferShowTimer?.cancel();
     _updateHistory();
     // 兜底关闭常亮：避免播放中直接退出页面时监听器没机会把屏幕唤醒标志清掉
     if (_awake) {
@@ -453,6 +468,10 @@ class _PlayPageState extends State<PlayPage> {
 
     _playUrl = target;
     _controller.removeListener(_onControllerUpdate);
+    // 旧播放器马上要被释放：它的缓冲状态和跳转计时都作废，否则换集后
+    // 转圈会带着上一集的 buffering 状态留在画面上。
+    _endSeekBusy();
+    _syncBuffering(false);
     // 旧播放器马上要被释放，先停掉它的尺寸订阅
     unawaited(_sizeSub?.cancel());
     _sizeSub = null;
@@ -636,6 +655,30 @@ class _PlayPageState extends State<PlayPage> {
       _lastVideoSize = size;
       setState(() {});
     }
+    _syncBuffering(_controller.value.isBuffering);
+  }
+
+  /// 跟随播放器上报的缓冲状态。
+  ///
+  /// 这是「画面中央转圈」的**主信号**：跳转、起播、网络等数据都会置位。
+  /// 只靠「我们主动 seek 过」是不够的 —— 安卓的 video_player 在 seekTo 之后
+  /// 会立刻把 position 报成目标值（乐观更新），按位置判断等于刚显示就收起，
+  /// 用户看到的还是一副定住的画面。缓冲状态才是播放器自己说的实话。
+  ///
+  /// 置位时留 250ms 防抖：正常播放时个别事件会让它抖一下，真等数据才该转圈。
+  void _syncBuffering(bool buffering) {
+    if (buffering) {
+      if (_buffering || _bufferShowTimer != null) return;
+      _bufferShowTimer = Timer(const Duration(milliseconds: 250), () {
+        _bufferShowTimer = null;
+        if (!mounted || !_controller.value.isBuffering) return;
+        setState(() => _buffering = true);
+      });
+      return;
+    }
+    _bufferShowTimer?.cancel();
+    _bufferShowTimer = null;
+    if (_buffering && mounted) setState(() => _buffering = false);
   }
 
   Future<void> _loadDetail() async {
@@ -2344,7 +2387,8 @@ class _PlayPageState extends State<PlayPage> {
               ),
             ),
             // 跳转中同样要在全屏中央转圈：全屏走的是 _buildStage，共用这层
-            if (_seekBusy)
+            // 起播/失败时 _buildStageContent 自己已经有提示，别叠两个圈
+            if (_initialized && !_hasError && _busyIndicator)
               Positioned.fill(child: IgnorePointer(child: _buildSeekBusy())),
             // 手势层铺满整屏（两侧留黑也能滑），但压在控制层之下。
             // 全屏时单击开关控制层，所以这里要多接管 onTap。
@@ -2535,7 +2579,7 @@ class _PlayPageState extends State<PlayPage> {
     if (total > 0) _beginSeekBusy(target);
   }
 
-  /// 跳转开始：延迟 180ms 显形（跳得近时根本不闪），position 到达目标即收起，
+  /// 跳转开始：延迟 180ms 显形（跳得近时根本不闪），画面真的恢复后收起，
   /// 最长挂 8 秒兜底（跳片尾 / seek 失败时不能一直转下去）。
   void _beginSeekBusy(Duration target) {
     _seekTargetMs = target.inMilliseconds;
@@ -2547,12 +2591,25 @@ class _PlayPageState extends State<PlayPage> {
       setState(() => _seekBusy = true);
     });
     var ticks = 0;
+    var lastPos = -1;
     _seekPoll = Timer.periodic(const Duration(milliseconds: 120), (timer) {
       ticks++;
       final value = _controller.value;
-      final arrived = value.isInitialized &&
-          (value.position.inMilliseconds - _seekTargetMs).abs() <= 1200;
-      if (arrived || !value.isInitialized || ticks >= 66) {
+      if (!value.isInitialized) {
+        timer.cancel();
+        _endSeekBusy();
+        return;
+      }
+      final pos = value.position.inMilliseconds;
+      final arrived = (pos - _seekTargetMs).abs() <= 1200;
+      // position 会被乐观地设成目标值，光看「到达」会在还黑着的时候就收起；
+      // 播放中必须看到它真的往前走了（第二个 tick 起才算）再收。
+      final advancing = lastPos >= 0 && pos > lastPos;
+      if (lastPos < 0) lastPos = pos;
+      final settled = arrived &&
+          !value.isBuffering &&
+          (!value.isPlaying || (advancing && ticks > 1));
+      if (settled || ticks >= 66) {
         timer.cancel();
         _endSeekBusy();
       }
@@ -2969,7 +3026,8 @@ class _PlayPageState extends State<PlayPage> {
             Positioned.fill(child: _buildStage(area)),
             // 字幕压在画面上、手势层之下：不吃触摸，也不能挡倍速/亮度的滑动
             Positioned.fill(child: _buildSubtitleLayer(area)),
-            if (_seekBusy)
+            // 起播/失败时 _buildStageContent 自己已经有提示，别叠两个圈
+            if (_initialized && !_hasError && _busyIndicator)
               Positioned.fill(child: IgnorePointer(child: _buildSeekBusy())),
             if (interactive) _buildGestureLayer(onTap: _toggleFullscreen),
             if (interactive && _gestureActive)
