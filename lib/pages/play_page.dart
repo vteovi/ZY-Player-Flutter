@@ -360,9 +360,18 @@ class _PlayPageState extends State<PlayPage> {
     _loadSystemLevels();
     _pipChannel.setMethodCallHandler(_onPipCall);
     _windowChannel.setMethodCallHandler(_onWindowCall);
-    // 每 10 秒写一次播放进度
+    // 播放进度不再按固定周期写盘。
+    //
+    // ⚠️ Windows 上 shared_preferences 的落盘是 `writeAsStringSync`（整份
+    // preferences JSON 同步重写，见 shared_preferences_windows 的
+    // `_writePreferences`），而且跑在 UI isolate 上。原先每 10 秒写一次历史，
+    // 等于每 10 秒把 UI 线程按在地上几毫秒 —— 视频上就是「规律性一跳」，
+    // 安卓侧写的是小文件、几乎无感，所以同一个源手机不卡。
+    // 改成只在真正会离开当前进度的时机写：暂停 / 切集 / 退出页面（见
+    // `_onControllerUpdate`、`_switchEpisode`、`dispose`），这里只留 60 秒
+    // 兜底一次，防止长时间播放中途崩溃丢掉整集进度。
     _historyTimer = Timer.periodic(
-      const Duration(seconds: 10),
+      const Duration(seconds: 60),
       (_) => _updateHistory(),
     );
   }
@@ -583,6 +592,9 @@ class _PlayPageState extends State<PlayPage> {
     if (playing != _awake) {
       _awake = playing;
       SystemControl.setKeepScreenOn(playing);
+      // 暂停 / 播完时落一次进度。写盘在 Windows 上是同步的，只能挑这种
+      // 「用户不会盯着画面」的时机，不能按周期写（见 _historyTimer 的注释）。
+      if (!playing) unawaited(_updateHistory());
     }
     // 播放中出错时刷新一次
     if (_controller.value.hasError && !_hasError) {
@@ -933,7 +945,10 @@ class _PlayPageState extends State<PlayPage> {
     }
   }
 
-  /// 每 10 秒记录一次播放进度。
+  /// 记录一次播放进度。
+  ///
+  /// 调用点都挑在「不会打断画面」的时机（暂停 / 切集 / 退出页面 / 60 秒兜底）：
+  /// Windows 的落盘是同步 IO，按周期写会出现规律性掉帧。
   /// 直接写库而不触发通知：播放中的界面不需要重绘，历史页进入时会重新读库。
   Future<void> _updateHistory() async {
     final detail = _detail;
@@ -956,6 +971,9 @@ class _PlayPageState extends State<PlayPage> {
   }
 
   Future<void> _switchEpisode(PlayItem item) async {
+    // 先把**当前这一集**的进度落盘：下面 setState 会立刻把 _title / _currentUrl
+    // 换成新集，写盘时机再晚一点就会把旧集的位置记到新集名字上。
+    await _updateHistory();
     setState(() {
       _initialized = false;
       _hasError = false;
@@ -978,7 +996,6 @@ class _PlayPageState extends State<PlayPage> {
     await _controller.pause();
     // 逐集过解析接口：同一个源里各集的地址形态可能不一样（直链 / 网页混排）
     await _attach(item.value);
-    await _updateHistory();
   }
 
   /// 切换播放线路：尽量停在同一集，名字对不上就按原位置就近取。
