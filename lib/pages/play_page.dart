@@ -579,6 +579,8 @@ class _PlayPageState extends State<PlayPage> {
     final value = _controller.value;
     if (value.isPlaying) {
       _controller.pause();
+      // 用户主动暂停：这是最干净的落盘时机，进度不该等到退出页面才记
+      unawaited(_updateHistory());
     } else {
       _controller.play();
     }
@@ -592,9 +594,13 @@ class _PlayPageState extends State<PlayPage> {
     if (playing != _awake) {
       _awake = playing;
       SystemControl.setKeepScreenOn(playing);
-      // 暂停 / 播完时落一次进度。写盘在 Windows 上是同步的，只能挑这种
-      // 「用户不会盯着画面」的时机，不能按周期写（见 _historyTimer 的注释）。
-      if (!playing) unawaited(_updateHistory());
+      // 只在「播完」这种明确的终点落一次进度。
+      // 不能拿「isPlaying 变 false」当写盘信号：fvp 在缓冲/卡顿时 isPlaying
+      // 会短暂抖动，写盘本身又会阻塞 UI，正好形成「越卡越写、越写越卡」的循环。
+      // 用户手动暂停走 _togglePlay，那里已经写过。
+      if (!playing && _controller.value.isCompleted) {
+        unawaited(_updateHistory());
+      }
     }
     // 播放中出错时刷新一次
     if (_controller.value.hasError && !_hasError) {
