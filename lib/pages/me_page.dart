@@ -1229,12 +1229,22 @@ class _VersionUpdateTileState extends State<_VersionUpdateTile> {
 
   @override
   Widget build(BuildContext context) {
-    return _SettingsTile(
-      icon: Icons.system_update_alt,
-      title: '版本更新',
-      subtitle: _label.isEmpty ? '读取版本号…' : _label,
-      subtitleMaxLines: 1,
-      onTap: widget.onTap,
+    return GestureDetector(
+      // 长按是隐藏入口：打开左上角性能浮层（帧耗时 / 掉帧 / 本进程 CPU）。
+      // 排查「卡顿 + CPU 跳高」时用，普通用户点不到，也不会误触。
+      onLongPress: () {
+        final state = context.read<AppState>();
+        final next = !state.config.showPerfHud;
+        state.setShowPerfHud(next);
+        showToast(context, next ? '已显示性能信息（左上角），长按可关闭' : '已关闭性能信息');
+      },
+      child: _SettingsTile(
+        icon: Icons.system_update_alt,
+        title: '版本更新',
+        subtitle: _label.isEmpty ? '读取版本号…' : _label,
+        subtitleMaxLines: 1,
+        onTap: widget.onTap,
+      ),
     );
   }
 }

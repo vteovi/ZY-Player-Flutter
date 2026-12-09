@@ -12,6 +12,7 @@ import 'utils/app_colors.dart';
 import 'utils/constants.dart';
 import 'utils/cover_cache.dart';
 import 'utils/poster_ratio.dart';
+import 'widgets/perf_hud.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -77,6 +78,18 @@ class _AppRoot extends StatelessWidget {
       theme: _buildTheme(Brightness.light),
       darkTheme: _buildTheme(Brightness.dark),
       themeMode: _themeModeMap[mode] ?? ThemeMode.system,
+      // 性能浮层挂在 Navigator 外层，这样播放页、弹窗、全屏都盖得到；
+      // 默认不显示（开关见 设置 → 关于 → 长按「版本更新」）。
+      builder: (context, child) => Directionality(
+        textDirection: TextDirection.ltr,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            child ?? const SizedBox.shrink(),
+            const PerfHudOverlay(),
+          ],
+        ),
+      ),
       // 直接进主页：原生 LaunchTheme 已是纯色背景（drawable-v21 跟随系统深浅），
       // 去掉 Flutter 层的 logo+转圈开屏，原生背景 → 主页内容 无缝衔接。
       home: const MainPage(),

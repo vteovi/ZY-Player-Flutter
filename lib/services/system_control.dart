@@ -324,6 +324,26 @@ class SystemControl {
     }
   }
 
+  /// 本进程 CPU 占用率（**整机百分比**，已按核心数折算）。读不到返回 -1。
+  ///
+  /// 只在 Windows 上实现：Dart 没有读 CPU 的 API，`ProcessInfo` 只有内存。
+  /// 原生侧用 `GetProcessTimes` 取内核+用户时间，与上一次调用求差，再除以
+  /// 两次调用的墙钟时间和核心数。**这是个差值接口**：第一次调用必然返回 -1，
+  /// 必须间隔一段时间再调（见 `PerfMonitor`，每秒一次）。
+  ///
+  /// 用途只有一个：判断「卡顿时 CPU 跳高」是不是本进程造成的。是本进程 →
+  /// 继续查 Dart / GPU；不是 → 说明被系统或别的程序抢占，改代码没用。
+  static Future<double> processCpuPercent() async {
+    if (!Platform.isWindows) return -1;
+    try {
+      final value =
+          await _windowChannel.invokeMethod<double>('getProcessCpu');
+      return value ?? -1;
+    } catch (_) {
+      return -1;
+    }
+  }
+
   /// 是否已允许「安装未知来源应用」（Android 8.0+ 需要，低版本恒为 true）。
   static Future<bool> canInstallPackages() async {
     if (!Platform.isAndroid) return false;

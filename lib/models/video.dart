@@ -522,6 +522,10 @@ class AppConfig {
   /// 直连 GitHub raw 不通时，可改成自己的服务器或 Gitee raw 地址。
   final String updateUrl;
 
+  /// 左上角是否显示性能信息浮层（帧耗时 / 掉帧 / 本进程 CPU）。
+  /// 默认关闭，入口在 设置 → 关于 → 「版本更新」长按，用于排查卡顿。
+  final bool showPerfHud;
+
   const AppConfig({
     this.id = 0,
     this.key = 'config',
@@ -544,6 +548,7 @@ class AppConfig {
     this.subtitleSource = 'xunlei',
     this.subtitleLanguage = 'chi',
     this.updateUrl = '',
+    this.showPerfHud = false,
   });
 
   factory AppConfig.fromJson(Map<dynamic, dynamic> json) {
@@ -585,6 +590,8 @@ class AppConfig {
       }(),
       subtitleLanguage: (json['subtitleLanguage'] ?? 'chi').toString(),
       updateUrl: (json['updateUrl'] ?? '').toString(),
+      showPerfHud:
+          json['showPerfHud'] == true || json['showPerfHud'].toString() == 'true',
     );
   }
 
@@ -614,6 +621,7 @@ class AppConfig {
         'subtitleSource': subtitleSource,
         'subtitleLanguage': subtitleLanguage,
         'updateUrl': updateUrl,
+        'showPerfHud': showPerfHud,
       };
 
   AppConfig copyWith({
@@ -636,6 +644,7 @@ class AppConfig {
     String? subtitleSource,
     String? subtitleLanguage,
     String? updateUrl,
+    bool? showPerfHud,
   }) =>
       AppConfig(
         id: id,
@@ -660,5 +669,6 @@ class AppConfig {
         subtitleSource: subtitleSource ?? this.subtitleSource,
         subtitleLanguage: subtitleLanguage ?? this.subtitleLanguage,
         updateUrl: updateUrl ?? this.updateUrl,
+        showPerfHud: showPerfHud ?? this.showPerfHud,
       );
 }

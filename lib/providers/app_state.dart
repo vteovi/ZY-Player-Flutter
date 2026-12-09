@@ -431,6 +431,15 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 左上角性能浮层开关（设置 → 关于 → 「版本更新」长按）。
+  /// 采样器由浮层自己启停，这里只负责持久化与通知。
+  Future<void> setShowPerfHud(bool value) async {
+    if (_config.showPerfHud == value) return;
+    _config = _config.copyWith(showPerfHud: value);
+    await ZyDatabase.instance.put(DbNames.setting, _config.toJson());
+    notifyListeners();
+  }
+
   /// 字幕字号档位（0 小 / 1 标准 / 2 大 / 3 特大）。
   Future<void> setSubtitleSize(int size) async {
     final next = size.clamp(0, 3);
