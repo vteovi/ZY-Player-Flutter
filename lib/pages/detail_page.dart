@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -12,6 +13,7 @@ import '../services/http_service.dart';
 import '../services/system_control.dart';
 import '../utils/app_colors.dart';
 import '../utils/image_cache.dart';
+import '../utils/poster_ratio.dart';
 import '../utils/toast.dart';
 import '../widgets/common_widgets.dart';
 import 'play_page.dart';
@@ -58,7 +60,53 @@ class _DetailPageState extends State<DetailPage> {
   @override
   void initState() {
     super.initState();
+    // 海报框按图片真实比例算，比例是异步量出来的（首次多为「不知道」），
+    // 量到后这里重排一次，把 2:3 的占位纠正成真实比例。
+    PosterRatio.revision.addListener(_onPosterRatioChanged);
     _load();
+  }
+
+  @override
+  void dispose() {
+    PosterRatio.revision.removeListener(_onPosterRatioChanged);
+    super.dispose();
+  }
+
+  void _onPosterRatioChanged() {
+    if (!mounted) return;
+    final pic = _detail?.pic ?? '';
+    if (pic.isEmpty || PosterRatio.of(pic) == null) return;
+    setState(() {});
+  }
+
+  /// 等海报解码完，把「宽 / 高」记进 [PosterRatio]。
+  ///
+  /// 同一 URL 只探一次；失败也放开标记，下次进详情还能再试。
+  void _probePosterRatio(String pic) {
+    if (pic.isEmpty || PosterRatio.of(pic) != null) return;
+    if (!PosterRatio.beginProbe(pic)) return;
+    final stream = CachedNetworkImageProvider(pic, cacheManager: AppImageCache.instance)
+        .resolve(ImageConfiguration.empty);
+    late final ImageStreamListener listener;
+    var done = false;
+    void finish() {
+      if (done) return;
+      done = true;
+      PosterRatio.endProbe(pic);
+      // 图片已在缓存里时回调是同步发生的，此时不能直接移除自己
+      scheduleMicrotask(() => stream.removeListener(listener));
+    }
+
+    listener = ImageStreamListener(
+      (info, _) {
+        final w = info.image.width;
+        final h = info.image.height;
+        if (w > 0 && h > 0) PosterRatio.remember(pic, w / h);
+        finish();
+      },
+      onError: (_, __) => finish(),
+    );
+    stream.addListener(listener);
   }
 
   String get _recordKey => '${widget.siteKey}-${widget.videoId}';
@@ -97,6 +145,9 @@ class _DetailPageState extends State<DetailPage> {
         // 源站连通但没返回这条影片：多半是被下架 / 改版，给出比通用文案更准的提示
         _error = detail == null ? '源站未返回该影片的数据' : null;
       });
+      // 海报框要按真实比例摆，这里把比例量出来（图片已在列表里缓存过时
+      // 几乎瞬间返回，不会额外占带宽）。
+      _probePosterRatio(detail?.pic ?? '');
       // 收藏 / 历史条目没存播放地址，从那里点「外部播放」跳进来，
       // 详情加载好后直接弹选集，省掉再点一次「外部播放」按钮。
       if (widget.autoExternal && _playList.isNotEmpty) {
@@ -292,11 +343,19 @@ class _DetailPageState extends State<DetailPage> {
       showToast(context, '没有解析到可播放地址', success: false);
       return;
     }
+    // 绿色播放按钮交给内置播放页还是外部播放器，由收藏左边的切换按钮决定，
+    // 选择存在 config 里、全局生效。外部播放同样先选集，只是把选中的地址
+    // 交给系统 / 指定播放器，而不是自己起播放页。
+    final external = context.read<AppState>().config.detailPlayExternal;
     if (_playList.length == 1) {
-      _openPlay(_playList.first);
+      if (external) {
+        await _openExternal(_playList.first);
+      } else {
+        _openPlay(_playList.first);
+      }
       return;
     }
-    _showPlayPicker();
+    _showPlayPicker(external: external);
   }
 
   /// 用外部播放器打开：与内置播放一样先选集，再交给系统选择器
@@ -492,49 +551,23 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
+  /// 宽屏断点：到这个宽度就把详情拆成左右两栏。
+  ///
+  /// 阈值取 900 而不是 600：600 只是平板竖屏，一列海报加一列文字还撑得住；
+  /// 真正需要换排版的是桌面窗口和横屏平板 —— 单栏时海报被拉到满屏宽、
+  /// 简介一行两百多字符，读起来很累，右侧还留一大片空白。
+  static const double _wideBreakpoint = 900;
+
+  /// 单栏布局的最大内容宽度。窗口再宽也不把卡片拉满，避免一片大白。
+  static const double _narrowMaxWidth = 720;
+
   Widget _buildContent(Size size) {
     final detail = _detail!;
-    final content = SingleChildScrollView(
-      child: Column(
-        children: [
-          SizedBox(height: size.height * 0.1),
-          Center(
-            child: Container(
-              decoration: BoxDecoration(
-                border: Border.all(color: Colors.white, width: 3),
-                boxShadow: const [
-                  BoxShadow(color: Color(0x55ACACAC), blurRadius: 20),
-                ],
-              ),
-              child: detail.pic.isEmpty
-                  ? const SizedBox(width: 160, height: 220)
-                  : CachedNetworkImage(
-                      imageUrl: detail.pic,
-                      cacheManager: AppImageCache.instance,
-                      height: size.height * 0.36,
-                      fit: BoxFit.fitHeight,
-                      // 详情大图是焦点图，给到 600px 宽解码，清晰又不浪费内存
-                      memCacheWidth: 600,
-                      placeholder: (_, __) => const SizedBox(
-                        width: 160,
-                        height: 220,
-                        child: Center(child: CircularProgressIndicator()),
-                      ),
-                      errorWidget: (_, __, ___) => const SizedBox(
-                        width: 160,
-                        height: 220,
-                        child: Icon(Icons.broken_image, size: 48),
-                      ),
-                    ),
-            ),
-          ),
-          SizedBox(height: math.max(0, size.height * 0.08 - _actionLane)),
-          _buildInfoSection(detail),
-        ],
-      ),
-    );
+    final body = size.width >= _wideBreakpoint
+        ? _buildWideBody(size, detail)
+        : _buildNarrowBody(size, detail);
     // 只有一条线路时不必挂横向手势，省得和纵向滚动、文字选择互相争抢
-    if (_lines.length < 2) return content;
+    if (_lines.length < 2) return body;
     return GestureDetector(
       // 水平和纵向滚动各认各的方向，手指往上推仍然正常翻页
       onHorizontalDragStart: (_) => _lineDragDx = 0,
@@ -544,8 +577,126 @@ class _DetailPageState extends State<DetailPage> {
         _lineDragDx = 0;
         _handleLineSwipe(dx, d.primaryVelocity ?? 0);
       },
-      child: content,
+      child: body,
     );
+  }
+
+  /// 竖屏 / 窄窗口：海报在上、信息卡片在下，卡片上沿压着收藏与播放。
+  Widget _buildNarrowBody(Size size, VideoDetail detail) {
+    return SingleChildScrollView(
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: _narrowMaxWidth),
+          child: Column(
+            children: [
+              SizedBox(height: size.height * 0.1),
+              _buildPosterCard(
+                detail,
+                // 单栏内容限宽 720，两侧各留一点空气
+                maxWidth: math.min(size.width, _narrowMaxWidth) - 24,
+                maxHeight: size.height * 0.36,
+              ),
+              SizedBox(height: math.max(0, size.height * 0.08 - _actionLane)),
+              _buildInfoSection(detail),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 宽屏：左海报常驻、右信息独立滚动。
+  ///
+  /// 桌面窗口通常很宽很矮，单栏时海报占满一屏、想改线路还得往下滚。
+  /// 拆成两栏后左边海报一直看得见，右边一屏内就能读完简介并点播放。
+  Widget _buildWideBody(Size size, VideoDetail detail) {
+    // 左栏给固定宽度，海报再按自身比例在栏内居中 —— 这样右侧信息卡的宽度
+    // 不会因为这张海报是竖版还是横版而左右跳。
+    final wantWidth = (size.width * 0.26).clamp(220.0, 360.0);
+    final maxHeight = math.max(180.0, size.height - 76);
+    return Padding(
+      // 顶部让出返回按钮的位置，否则海报会压在它下面
+      padding: const EdgeInsets.fromLTRB(32, 60, 32, 0),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: wantWidth,
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: _buildPosterCard(detail,
+                  maxWidth: wantWidth, maxHeight: maxHeight),
+            ),
+          ),
+          const SizedBox(width: 28),
+          Expanded(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.only(bottom: 32),
+              child: _buildWideInfoCard(detail),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 海报卡片：白描边 + 投影，保持原来的视觉。
+  ///
+  /// 尺寸按图片**真实比例**贴合到 `maxWidth × maxHeight` 里，不裁切：采集站的
+  /// 海报有竖版、方版、也有横版剧照，早先宽屏按 2:3 硬裁，人物和片名会被切掉
+  /// 一条。比例还没量出来时先按 [PosterRatio.fallback] 占位，量到后 `revision`
+  /// 通知重排一次。
+  Widget _buildPosterCard(VideoDetail detail,
+      {required double maxWidth, required double maxHeight}) {
+    final box = _posterFitSize(detail.pic, maxWidth, maxHeight);
+    return Container(
+      width: box.width,
+      height: box.height,
+      decoration: BoxDecoration(
+        color: Colors.black,
+        border: Border.all(color: Colors.white, width: 3),
+        boxShadow: const [
+          BoxShadow(color: Color(0x55ACACAC), blurRadius: 20),
+        ],
+      ),
+      child: detail.pic.isEmpty
+          ? const SizedBox.expand()
+          : CachedNetworkImage(
+              imageUrl: detail.pic,
+              cacheManager: AppImageCache.instance,
+              width: box.width,
+              height: box.height,
+              // 框的比例就是图片比例，cover 与 contain 结果一样；用 contain
+              // 图的是万一比例还没量准，最多留边，绝不会切掉画面。
+              fit: BoxFit.contain,
+              // 详情大图是焦点图，给到 600px 宽解码，清晰又不浪费内存
+              memCacheWidth: 600,
+              placeholder: (_, __) => const Center(
+                child: SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              ),
+              errorWidget: (_, __, ___) => const Center(
+                child: Icon(Icons.broken_image, size: 40, color: Colors.white70),
+              ),
+            ),
+    );
+  }
+
+  /// 把海报按真实比例贴合到给定框内，返回实际绘制尺寸（宽 / 高）。
+  static Size _posterFitSize(String pic, double maxWidth, double maxHeight) {
+    final ratio = PosterRatio.ofOrFallback(pic); // 宽 / 高
+    var w = maxWidth;
+    var h = w / ratio;
+    // 超高海报（1:2 以上）会把高度顶爆，改成按高度封顶、宽度反推
+    if (h > maxHeight) {
+      h = maxHeight;
+      w = h * ratio;
+    }
+    return Size(w, h);
   }
 
   /// 悬浮按钮（收藏 / 播放）所需的上方透明空间高度。
@@ -565,6 +716,12 @@ class _DetailPageState extends State<DetailPage> {
         Padding(
           padding: const EdgeInsets.only(top: _actionLane),
           child: _buildInfoCard(detail),
+        ),
+        // 播放方式切换：决定绿色播放按钮走内置播放页还是外部播放器
+        Positioned(
+          top: _actionLane - 20,
+          right: 174,
+          child: _buildPlayModeToggle(isDark: isDark),
         ),
         // 收藏：圆心落在卡片上沿（原设计的 top:-28 换算而来）
         Positioned(
@@ -607,55 +764,7 @@ class _DetailPageState extends State<DetailPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // 文字区支持**自由选中**：长按选中一个词，再拖两端手柄扩到任意长度，
-          // 松手弹出「复制」；桌面端可直接鼠标拖选。片名 / 年份地区 / 导演 /
-          // 演员 / 简介都在可选中范围内。
-          //
-          // 有两个按钮留在 SelectionArea 外面：选择手势（长按拖动）和按钮点击
-          // 需要在手势竞技场里抢，混在一起容易出现「长按按钮变成选文字」。
-          SelectionArea(
-            contextMenuBuilder: _buildSelectionToolbar,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  detail.name,
-                  style: const TextStyle(
-                      fontSize: 20, fontWeight: FontWeight.w600),
-                ),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  children: [
-                    for (final text in [
-                      detail.area,
-                      detail.lang,
-                      detail.type,
-                      detail.year,
-                      detail.note,
-                    ])
-                      if (text.isNotEmpty) Text(text),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                if (detail.director.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 6),
-                    child: Text('导演: ${detail.director}'),
-                  ),
-                if (detail.actor.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 6),
-                    child: Text('演员: ${detail.actor}'),
-                  ),
-                if (detail.des.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 6),
-                    child: Text('简介: ${detail.des}'),
-                  ),
-              ],
-            ),
-          ),
+          _buildDetailText(detail),
           const SizedBox(height: 16),
           if (_lines.length > 1) ...[
             _buildLineBar(),
@@ -690,6 +799,142 @@ class _DetailPageState extends State<DetailPage> {
               icon: const Icon(Icons.copy_all_outlined, size: 18),
               label: const Text('复制播放地址'),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 片名 / 年份地区 / 导演 / 演员 / 简介。长按可自由选中复制，
+  /// 桌面端可直接鼠标拖选。
+  ///
+  /// 按钮不放进 SelectionArea：选择手势（长按拖动）和按钮点击要在手势竞技场里
+  /// 抢，混在一起容易出现「长按按钮变成选文字」。
+  Widget _buildDetailText(VideoDetail detail) {
+    return SelectionArea(
+      contextMenuBuilder: _buildSelectionToolbar,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            detail.name,
+            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            children: [
+              for (final text in [
+                detail.area,
+                detail.lang,
+                detail.type,
+                detail.year,
+                detail.note,
+              ])
+                if (text.isNotEmpty) Text(text),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (detail.director.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text('导演: ${detail.director}'),
+            ),
+          if (detail.actor.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text('演员: ${detail.actor}'),
+            ),
+          if (detail.des.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Text('简介: ${detail.des}'),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// 宽屏右侧信息卡：四角圆角浮起，操作放卡片内部。
+  ///
+  /// 窄屏那套「按钮压在卡片上沿」在宽屏没意义 —— 右边本来就是一张独立卡片，
+  /// 操作直接排在卡片顶部更自然，也不会和返回键、左侧海报抢位置。
+  Widget _buildWideInfoCard(VideoDetail detail) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final starred = context.watch<AppState>().isStarred(_recordKey);
+    return Container(
+      decoration: BoxDecoration(
+        color: isDark ? AppColors.darkBg : Colors.white,
+        borderRadius: BorderRadius.circular(24),
+        boxShadow: const [
+          BoxShadow(color: Color(0x33000000), blurRadius: 18),
+        ],
+      ),
+      padding: const EdgeInsets.fromLTRB(26, 20, 26, 26),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // 顶部操作区：播放方式切换 + 收藏 + 绿色播放
+          Row(
+            children: [
+              const Spacer(),
+              _buildPlayModeToggle(isDark: isDark),
+              const SizedBox(width: 10),
+              _actionButton(
+                icon: starred ? Icons.star : Icons.star_border,
+                color: starred
+                    ? const Color(0xFFFF4445)
+                    : (isDark ? Colors.white70 : const Color(0xFF606266)),
+                onTap: _toggleStar,
+              ),
+              const SizedBox(width: 14),
+              _actionButton(
+                icon: Icons.play_circle_filled,
+                color: const Color(0xFF6DD143),
+                size: 54,
+                onTap: _onPlayTap,
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          _buildDetailText(detail),
+          const SizedBox(height: 16),
+          if (_lines.length > 1) ...[
+            _buildLineBar(),
+            const SizedBox(height: 14),
+          ],
+          const Divider(height: 1),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: _onPlayTap,
+                  icon: const Icon(Icons.play_arrow),
+                  label: Text(_playList.length > 1
+                      ? '播放（共 ${_playList.length} 集）'
+                      : '立即播放'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              OutlinedButton.icon(
+                onPressed: _onExternalPlayTap,
+                icon: const Icon(Icons.open_in_new, size: 18),
+                label: const Text('外部播放'),
+              ),
+              const SizedBox(width: 10),
+              Tooltip(
+                message: '复制播放地址',
+                child: OutlinedButton(
+                  onPressed: _onCopyUrl,
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    minimumSize: const Size(0, 40),
+                  ),
+                  child: const Icon(Icons.copy_all_outlined, size: 18),
+                ),
+              ),
+            ],
           ),
         ],
       ),
@@ -801,6 +1046,66 @@ class _DetailPageState extends State<DetailPage> {
     return AdaptiveTextSelectionToolbar.buttonItems(
       anchors: state.contextMenuAnchors,
       buttonItems: items,
+    );
+  }
+
+  /// 播放方式切换：决定绿色播放按钮走内置播放页还是外部播放器。
+  ///
+  /// 做成带字的胶囊而不是纯图标圆点：这个位置已经压着收藏和播放两个圆按钮，
+  /// 再加一个无字圆点没人猜得出是干什么的。切到外部播放时整枚变橙色，
+  /// 一眼能看出「绿色按钮现在不再等于内置播放」。
+  Widget _buildPlayModeToggle({required bool isDark}) {
+    final external = context.watch<AppState>().config.detailPlayExternal;
+    final fg = external
+        ? const Color(0xFFFF8F1F)
+        : (isDark ? Colors.white70 : const Color(0xFF606266));
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () async {
+        final next = !external;
+        // 先落盘再提示：设置页 / 备份恢复都读 config，切完就算这次不播也记住
+        await context.read<AppState>().setDetailPlayExternal(next);
+        if (!mounted) return;
+        showToast(
+          context,
+          next ? '绿色按钮将用外部播放器打开' : '绿色按钮将用内置播放器打开',
+        );
+      },
+      child: Container(
+        height: 34,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          color: isDark ? AppColors.darkBg : Colors.white,
+          borderRadius: BorderRadius.circular(17),
+          border: Border.all(
+            color: external
+                ? const Color(0xFFFF8F1F).withValues(alpha: 0.55)
+                : (isDark ? Colors.white24 : const Color(0xFFF8F8F8)),
+          ),
+          boxShadow: const [
+            BoxShadow(color: Color(0x22000000), blurRadius: 6),
+          ],
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              external ? Icons.open_in_new : Icons.smartphone,
+              size: 15,
+              color: fg,
+            ),
+            const SizedBox(width: 4),
+            Text(
+              external ? '外部播放' : '内部播放',
+              style: TextStyle(
+                fontSize: 11.5,
+                color: fg,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 

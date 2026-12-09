@@ -502,6 +502,11 @@ class AppConfig {
   /// 之前选的是谁，方便重新选择。
   final String externalPlayerLabel;
 
+  /// 详情页绿色播放按钮走哪条路：false = 内置播放页，true = 外部播放器。
+  /// 由详情页收藏按钮左边的切换按钮控制，切换后一直记住。
+  /// 不影响「外部播放」那个独立按钮，它始终走外部播放。
+  final bool detailPlayExternal;
+
   /// 字幕字号档位：0 小 / 1 标准 / 2 大 / 3 特大。
   /// 播放页按画面短边的比例换算成实际字号，横竖屏、半屏、小窗都协调。
   final int subtitleSize;
@@ -516,6 +521,10 @@ class AppConfig {
   /// 为空时用内置默认地址（`UpdateService.defaultManifestUrl`）。
   /// 直连 GitHub raw 不通时，可改成自己的服务器或 Gitee raw 地址。
   final String updateUrl;
+
+  /// 左上角是否显示性能信息浮层（帧耗时 / 掉帧 / 本进程 CPU）。
+  /// 默认关闭，入口在 设置 → 关于 → 「版本更新」长按，用于排查卡顿。
+  final bool showPerfHud;
 
   const AppConfig({
     this.id = 0,
@@ -534,10 +543,12 @@ class AppConfig {
     this.externalPlayerPath = '',
     this.externalPlayerPackage = '',
     this.externalPlayerLabel = '',
+    this.detailPlayExternal = false,
     this.subtitleSize = 1,
     this.subtitleSource = 'xunlei',
     this.subtitleLanguage = 'chi',
     this.updateUrl = '',
+    this.showPerfHud = false,
   });
 
   factory AppConfig.fromJson(Map<dynamic, dynamic> json) {
@@ -566,6 +577,8 @@ class AppConfig {
       externalPlayerPath: (json['externalPlayerPath'] ?? '').toString(),
       externalPlayerPackage: (json['externalPlayerPackage'] ?? '').toString(),
       externalPlayerLabel: (json['externalPlayerLabel'] ?? '').toString(),
+      detailPlayExternal: json['detailPlayExternal'] == true ||
+          json['detailPlayExternal'].toString() == 'true',
       subtitleSize: () {
         final size = json['subtitleSize'];
         final value = size is num ? size.toInt() : int.tryParse('$size') ?? 1;
@@ -577,6 +590,8 @@ class AppConfig {
       }(),
       subtitleLanguage: (json['subtitleLanguage'] ?? 'chi').toString(),
       updateUrl: (json['updateUrl'] ?? '').toString(),
+      showPerfHud:
+          json['showPerfHud'] == true || json['showPerfHud'].toString() == 'true',
     );
   }
 
@@ -601,10 +616,12 @@ class AppConfig {
         'externalPlayerPath': externalPlayerPath,
         'externalPlayerPackage': externalPlayerPackage,
         'externalPlayerLabel': externalPlayerLabel,
+        'detailPlayExternal': detailPlayExternal,
         'subtitleSize': subtitleSize,
         'subtitleSource': subtitleSource,
         'subtitleLanguage': subtitleLanguage,
         'updateUrl': updateUrl,
+        'showPerfHud': showPerfHud,
       };
 
   AppConfig copyWith({
@@ -622,10 +639,12 @@ class AppConfig {
     String? externalPlayerPath,
     String? externalPlayerPackage,
     String? externalPlayerLabel,
+    bool? detailPlayExternal,
     int? subtitleSize,
     String? subtitleSource,
     String? subtitleLanguage,
     String? updateUrl,
+    bool? showPerfHud,
   }) =>
       AppConfig(
         id: id,
@@ -645,9 +664,11 @@ class AppConfig {
         externalPlayerPackage:
             externalPlayerPackage ?? this.externalPlayerPackage,
         externalPlayerLabel: externalPlayerLabel ?? this.externalPlayerLabel,
+        detailPlayExternal: detailPlayExternal ?? this.detailPlayExternal,
         subtitleSize: subtitleSize ?? this.subtitleSize,
         subtitleSource: subtitleSource ?? this.subtitleSource,
         subtitleLanguage: subtitleLanguage ?? this.subtitleLanguage,
         updateUrl: updateUrl ?? this.updateUrl,
+        showPerfHud: showPerfHud ?? this.showPerfHud,
       );
 }

@@ -1,6 +1,7 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -123,6 +124,64 @@ bool FlutterWindow::OnCreate() {
           Win32Window::Trace("channel window.exitFullscreen");
           this->ExitFullscreen();
           result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "getAppVersion") {
+          // Version string is injected at configure time from pubspec.yaml
+          // (FLUTTER_VERSION, see runner/CMakeLists.txt), e.g. "1.62.5+280".
+          // Android reads it from PackageManager; the desktop build has no
+          // package manager, so this channel is the only source of truth.
+          result->Success(flutter::EncodableValue(std::string(FLUTTER_VERSION)));
+        } else if (call.method_name() == "getProcessCpu") {
+          // Process CPU usage in percent of the WHOLE machine (already divided
+          // by the core count), so 100% means every core saturated.
+          //
+          // This is a delta API: GetProcessTimes returns accumulated kernel +
+          // user time, so the first call has no previous sample and returns
+          // -1. The Dart side (PerfMonitor) polls about once per second.
+          //
+          // Why it exists: users report periodic stutter with a CPU spike and
+          // there is no periodic task in Dart at all. Knowing whether the spike
+          // belongs to this process decides whether more code changes are
+          // worth making.
+          static ULONGLONG last_cpu_100ns = 0;
+          static LARGE_INTEGER last_counter = {};
+          static LARGE_INTEGER counter_freq = {};
+          if (counter_freq.QuadPart == 0) {
+            ::QueryPerformanceFrequency(&counter_freq);
+          }
+          ULONGLONG cpu_100ns = 0;
+          FILETIME ft_creation{}, ft_exit{}, ft_kernel{}, ft_user{};
+          if (::GetProcessTimes(::GetCurrentProcess(), &ft_creation, &ft_exit,
+                                &ft_kernel, &ft_user)) {
+            const ULONGLONG k = (static_cast<ULONGLONG>(ft_kernel.dwHighDateTime)
+                                 << 32) |
+                                ft_kernel.dwLowDateTime;
+            const ULONGLONG u = (static_cast<ULONGLONG>(ft_user.dwHighDateTime)
+                                 << 32) |
+                                ft_user.dwLowDateTime;
+            cpu_100ns = k + u;
+          }
+          LARGE_INTEGER now_counter;
+          ::QueryPerformanceCounter(&now_counter);
+          double percent = -1.0;
+          if (last_cpu_100ns != 0 && last_counter.QuadPart != 0 &&
+              counter_freq.QuadPart > 0 && cpu_100ns >= last_cpu_100ns) {
+            const double cpu_delta =
+                static_cast<double>(cpu_100ns - last_cpu_100ns);  // 100ns
+            const double wall_seconds =
+                static_cast<double>(now_counter.QuadPart -
+                                    last_counter.QuadPart) /
+                static_cast<double>(counter_freq.QuadPart);
+            SYSTEM_INFO sys_info{};
+            ::GetSystemInfo(&sys_info);
+            const int cores = static_cast<int>(sys_info.dwNumberOfProcessors);
+            if (wall_seconds > 0.0001 && cores > 0) {
+              // cpu_delta is in 100ns units: /1e7 -> seconds of CPU time.
+              percent = (cpu_delta / 1e7) / (wall_seconds * cores) * 100.0;
+            }
+          }
+          last_cpu_100ns = cpu_100ns;
+          last_counter = now_counter;
+          result->Success(flutter::EncodableValue(percent));
         } else {
           result->NotImplemented();
         }

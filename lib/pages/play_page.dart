@@ -169,6 +169,25 @@ class _PlayPageState extends State<PlayPage> {
   /// 滑动 seek 进行中
   bool _seekActive = false;
 
+  // ---- 跳转等待反馈（画面中央转圈）----
+
+  /// 用户主动跳转（点/拖进度条、全屏横滑快进）后，到画面恢复之间在画面中央
+  /// 转圈。
+  ///
+  /// 不用 `value.isBuffering` 自动推断：fvp（Windows）的缓冲标志上报时机和
+  /// ExoPlayer 不一致，漏报会让转圈永远挂着、误报会让它正常播放时闪。这里
+  /// 完全由「发起 seek」和「position 到达目标」两端界定，跨平台行为一致。
+  bool _seekBusy = false;
+
+  /// 本次跳转的目标位置（毫秒），`_seekBusy` 的收尾判据
+  int _seekTargetMs = 0;
+
+  /// 延迟显形：跳得近时 seek 几十毫秒就完成，转圈一闪反而刺眼
+  Timer? _seekShowTimer;
+
+  /// 轮询 position 是否已到达目标（只在跳转期间跑，结束即取消）
+  Timer? _seekPoll;
+
   /// seek 预览目标进度（0~1），用于 HUD 显示
   double _seekPreviewFraction = 0;
 
@@ -360,9 +379,18 @@ class _PlayPageState extends State<PlayPage> {
     _loadSystemLevels();
     _pipChannel.setMethodCallHandler(_onPipCall);
     _windowChannel.setMethodCallHandler(_onWindowCall);
-    // 每 10 秒写一次播放进度
+    // 播放进度不再按固定周期写盘。
+    //
+    // ⚠️ Windows 上 shared_preferences 的落盘是 `writeAsStringSync`（整份
+    // preferences JSON 同步重写，见 shared_preferences_windows 的
+    // `_writePreferences`），而且跑在 UI isolate 上。原先每 10 秒写一次历史，
+    // 等于每 10 秒把 UI 线程按在地上几毫秒 —— 视频上就是「规律性一跳」，
+    // 安卓侧写的是小文件、几乎无感，所以同一个源手机不卡。
+    // 改成只在真正会离开当前进度的时机写：暂停 / 切集 / 退出页面（见
+    // `_onControllerUpdate`、`_switchEpisode`、`dispose`），这里只留 60 秒
+    // 兜底一次，防止长时间播放中途崩溃丢掉整集进度。
     _historyTimer = Timer.periodic(
-      const Duration(seconds: 10),
+      const Duration(seconds: 60),
       (_) => _updateHistory(),
     );
   }
@@ -374,6 +402,8 @@ class _PlayPageState extends State<PlayPage> {
     _historyTimer?.cancel();
     _statsTimer?.cancel();
     _hideTimer?.cancel();
+    _seekPoll?.cancel();
+    _seekShowTimer?.cancel();
     _updateHistory();
     // 兜底关闭常亮：避免播放中直接退出页面时监听器没机会把屏幕唤醒标志清掉
     if (_awake) {
@@ -570,6 +600,8 @@ class _PlayPageState extends State<PlayPage> {
     final value = _controller.value;
     if (value.isPlaying) {
       _controller.pause();
+      // 用户主动暂停：这是最干净的落盘时机，进度不该等到退出页面才记
+      unawaited(_updateHistory());
     } else {
       _controller.play();
     }
@@ -583,6 +615,13 @@ class _PlayPageState extends State<PlayPage> {
     if (playing != _awake) {
       _awake = playing;
       SystemControl.setKeepScreenOn(playing);
+      // 只在「播完」这种明确的终点落一次进度。
+      // 不能拿「isPlaying 变 false」当写盘信号：fvp 在缓冲/卡顿时 isPlaying
+      // 会短暂抖动，写盘本身又会阻塞 UI，正好形成「越卡越写、越写越卡」的循环。
+      // 用户手动暂停走 _togglePlay，那里已经写过。
+      if (!playing && _controller.value.isCompleted) {
+        unawaited(_updateHistory());
+      }
     }
     // 播放中出错时刷新一次
     if (_controller.value.hasError && !_hasError) {
@@ -933,7 +972,10 @@ class _PlayPageState extends State<PlayPage> {
     }
   }
 
-  /// 每 10 秒记录一次播放进度。
+  /// 记录一次播放进度。
+  ///
+  /// 调用点都挑在「不会打断画面」的时机（暂停 / 切集 / 退出页面 / 60 秒兜底）：
+  /// Windows 的落盘是同步 IO，按周期写会出现规律性掉帧。
   /// 直接写库而不触发通知：播放中的界面不需要重绘，历史页进入时会重新读库。
   Future<void> _updateHistory() async {
     final detail = _detail;
@@ -956,6 +998,9 @@ class _PlayPageState extends State<PlayPage> {
   }
 
   Future<void> _switchEpisode(PlayItem item) async {
+    // 先把**当前这一集**的进度落盘：下面 setState 会立刻把 _title / _currentUrl
+    // 换成新集，写盘时机再晚一点就会把旧集的位置记到新集名字上。
+    await _updateHistory();
     setState(() {
       _initialized = false;
       _hasError = false;
@@ -978,7 +1023,6 @@ class _PlayPageState extends State<PlayPage> {
     await _controller.pause();
     // 逐集过解析接口：同一个源里各集的地址形态可能不一样（直链 / 网页混排）
     await _attach(item.value);
-    await _updateHistory();
   }
 
   /// 切换播放线路：尽量停在同一集，名字对不上就按原位置就近取。
@@ -2299,6 +2343,9 @@ class _PlayPageState extends State<PlayPage> {
                 ),
               ),
             ),
+            // 跳转中同样要在全屏中央转圈：全屏走的是 _buildStage，共用这层
+            if (_seekBusy)
+              Positioned.fill(child: IgnorePointer(child: _buildSeekBusy())),
             // 手势层铺满整屏（两侧留黑也能滑），但压在控制层之下。
             // 全屏时单击开关控制层，所以这里要多接管 onTap。
             _buildGestureLayer(onTap: _toggleControls),
@@ -2475,11 +2522,49 @@ class _PlayPageState extends State<PlayPage> {
 
   void _onSeekEnd() {
     if (!_seekActive) return;
+    final total = _controller.value.duration.inMilliseconds;
+    // 抬手目标要在清空预览值之前算出来
+    final target = total > 0
+        ? Duration(milliseconds: (total * _seekPreviewFraction).round())
+        : Duration.zero;
     setState(() {
       _seekActive = false;
       _seekPreviewFraction = 0;
       _seekDeltaSeconds = 0;
     });
+    if (total > 0) _beginSeekBusy(target);
+  }
+
+  /// 跳转开始：延迟 180ms 显形（跳得近时根本不闪），position 到达目标即收起，
+  /// 最长挂 8 秒兜底（跳片尾 / seek 失败时不能一直转下去）。
+  void _beginSeekBusy(Duration target) {
+    _seekTargetMs = target.inMilliseconds;
+    _seekPoll?.cancel();
+    _seekShowTimer?.cancel();
+    _seekShowTimer = Timer(const Duration(milliseconds: 180), () {
+      // `_seekPoll` 已被收尾清空 = seek 已经完成，不必再闪一下
+      if (!mounted || _seekPoll == null) return;
+      setState(() => _seekBusy = true);
+    });
+    var ticks = 0;
+    _seekPoll = Timer.periodic(const Duration(milliseconds: 120), (timer) {
+      ticks++;
+      final value = _controller.value;
+      final arrived = value.isInitialized &&
+          (value.position.inMilliseconds - _seekTargetMs).abs() <= 1200;
+      if (arrived || !value.isInitialized || ticks >= 66) {
+        timer.cancel();
+        _endSeekBusy();
+      }
+    });
+  }
+
+  void _endSeekBusy() {
+    _seekPoll?.cancel();
+    _seekPoll = null;
+    _seekShowTimer?.cancel();
+    _seekShowTimer = null;
+    if (_seekBusy && mounted) setState(() => _seekBusy = false);
   }
 
   /// 长按开始：把播放速度提到设定的倍率。
@@ -2845,6 +2930,28 @@ class _PlayPageState extends State<PlayPage> {
     );
   }
 
+  /// 跳转中的中央转圈：半透明圆底 + 细白环，跟播放器惯用的 buffer 提示一致。
+  /// 自己不吃指针（外面对它包了 `IgnorePointer`），跳转期间点击仍能落到手势层。
+  Widget _buildSeekBusy() {
+    return Center(
+      child: Container(
+        width: 54,
+        height: 54,
+        decoration: const BoxDecoration(
+          color: Color(0x8A000000),
+          shape: BoxShape.circle,
+        ),
+        child: const Padding(
+          padding: EdgeInsets.all(15),
+          child: CircularProgressIndicator(
+            strokeWidth: 2.4,
+            color: Colors.white,
+          ),
+        ),
+      ),
+    );
+  }
+
   /// 竖屏：黑底容器的高度就是画面区域的高度，区域形状见 `_stageAreaSize`。
   ///
   /// 画面之上再叠一层手势层（与全屏同一套实现）：左半屏上下滑调亮度、
@@ -2862,6 +2969,8 @@ class _PlayPageState extends State<PlayPage> {
             Positioned.fill(child: _buildStage(area)),
             // 字幕压在画面上、手势层之下：不吃触摸，也不能挡倍速/亮度的滑动
             Positioned.fill(child: _buildSubtitleLayer(area)),
+            if (_seekBusy)
+              Positioned.fill(child: IgnorePointer(child: _buildSeekBusy())),
             if (interactive) _buildGestureLayer(onTap: _toggleFullscreen),
             if (interactive && _gestureActive)
               Positioned.fill(child: IgnorePointer(child: _buildGestureHud())),
@@ -3090,6 +3199,8 @@ class _PlayPageState extends State<PlayPage> {
               backgroundColor: darkTrack
                   ? const Color(0x33FFFFFF)
                   : const Color(0x1F000000),
+              // 跳出去之后在画面中央转圈，直到 position 追上目标
+              onSeekCommitted: _beginSeekBusy,
             ),
           ),
           const SizedBox(width: 10),
@@ -3525,6 +3636,7 @@ class _ProgressSlider extends StatefulWidget {
     required this.playedColor,
     required this.bufferedColor,
     required this.backgroundColor,
+    this.onSeekCommitted,
   });
 
   final VideoPlayerController controller;
@@ -3535,14 +3647,20 @@ class _ProgressSlider extends StatefulWidget {
   final Color bufferedColor;
   final Color backgroundColor;
 
+  /// 真正发起过一次跳转后回调目标位置，用来在画面中央显示等待提示。
+  final ValueChanged<Duration>? onSeekCommitted;
+
   @override
   State<_ProgressSlider> createState() => _ProgressSliderState();
 }
 
 class _ProgressSliderState extends State<_ProgressSlider> {
   /// 拖动 / 点击过程中手指对应的进度（0~1）。
-  /// 非 null 时优先显示它，避免 `seekTo` 生效前的跳回；抬手后置回 null。
+  /// 非 null 时优先显示它，避免 `seekTo` 生效前的跳回；位置追上目标后自动交回。
   double? _pending;
+
+  /// `_pending` 的生效时刻，用于兜底清除（seek 失败时 position 永远追不上）
+  DateTime? _pendingAt;
 
   /// 拖动前是否在播放，抬手时恢复
   bool _wasPlaying = false;
@@ -3552,9 +3670,26 @@ class _ProgressSliderState extends State<_ProgressSlider> {
   double get _durationMs => _controller.value.duration.inMilliseconds.toDouble();
 
   double get _fraction {
-    final pending = _pending;
-    if (pending != null) return pending;
     final total = _durationMs;
+    final pending = _pending;
+    if (pending != null) {
+      // seek 失败或超时：不能一直停在手指位置上
+      final since = _pendingAt;
+      if (since != null &&
+          DateTime.now().difference(since) > const Duration(seconds: 6)) {
+        _pending = null;
+        _pendingAt = null;
+      } else if (total > 0) {
+        final target = total * pending;
+        final pos = _controller.value.position.inMilliseconds.toDouble();
+        // 位置已经追上手动目标 → 交回真实进度（两者此时相等，不会跳变）
+        if ((pos - target).abs() > 900) return pending;
+        _pending = null;
+        _pendingAt = null;
+      } else {
+        return pending;
+      }
+    }
     if (total <= 0) return 0;
     return (_controller.value.position.inMilliseconds / total)
         .clamp(0.0, 1.0)
@@ -3575,15 +3710,27 @@ class _ProgressSliderState extends State<_ProgressSlider> {
   double _fractionAt(double dx, double trackWidth) =>
       ((dx - widget.thumbSize / 2) / trackWidth).clamp(0.0, 1.0).toDouble();
 
-  /// 按手指位置跳转。`trackWidth` 为 0（宽度还没量出来）时什么都不做。
-  void _seekTo(double dx, double trackWidth) {
+  /// 只更新进度条显示，不真跳 —— 见 [_commit]。
+  void _track(double dx, double trackWidth) {
     final value = _controller.value;
     if (!value.isInitialized) return;
     final total = _durationMs;
     if (total <= 0 || trackWidth <= 0) return;
-    final fraction = _fractionAt(dx, trackWidth);
-    setState(() => _pending = fraction);
-    _controller.seekTo(Duration(milliseconds: (total * fraction).round()));
+    setState(() {
+      _pending = _fractionAt(dx, trackWidth);
+      _pendingAt = DateTime.now();
+    });
+  }
+
+  /// 真正发起跳转。拖动过程**不跳**，抬手才跳一次：
+  /// HLS 每次 seek 都要重新拉分片，边拖边 seek 会在几秒内打出十几个分片请求，
+  /// 反而让抬手后的等待更久（而且拖动时画面本来就暂停着，跳了也看不见）。
+  void _commit(double fraction) {
+    final total = _durationMs;
+    if (total <= 0) return;
+    final target = Duration(milliseconds: (total * fraction).round());
+    _controller.seekTo(target);
+    widget.onSeekCommitted?.call(target);
   }
 
   void _onDragStart(double dx, double trackWidth) {
@@ -3591,11 +3738,24 @@ class _ProgressSliderState extends State<_ProgressSlider> {
     _wasPlaying = _controller.value.isPlaying;
     // 拖动期间先暂停，抬手再续播，跟官方 scrubber 行为一致
     if (_wasPlaying) _controller.pause();
-    _seekTo(dx, trackWidth);
+    _track(dx, trackWidth);
   }
 
-  void _onDragEnd() {
-    if (_pending != null) setState(() => _pending = null);
+  void _finishSeek() {
+    final pending = _pending;
+    if (pending != null) _commit(pending);
+    final value = _controller.value;
+    if (_wasPlaying && value.position != value.duration) {
+      _controller.play();
+    }
+    _wasPlaying = false;
+  }
+
+  /// 点击被拖动手势接管时调用：丢弃这次点击的预览，不发起跳转
+  /// （否则「点一下再拖」会先白白 seek 一次）。
+  void _abortSeek() {
+    _pending = null;
+    _pendingAt = null;
     final value = _controller.value;
     if (_wasPlaying && value.position != value.duration) {
       _controller.play();
@@ -3616,15 +3776,15 @@ class _ProgressSliderState extends State<_ProgressSlider> {
         final thumbTop = (widget.touchHeight - widget.thumbSize) / 2;
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
-          // 点一下就跳到该位置，按住横向拖动连续跟随
-          onTapDown: (d) => _seekTo(d.localPosition.dx, trackWidth),
-          onTapUp: (_) => _onDragEnd(),
-          onTapCancel: _onDragEnd,
+          // 点一下就跳到该位置；按住拖动只跟进度条，抬手才真跳
+          onTapDown: (d) => _track(d.localPosition.dx, trackWidth),
+          onTapUp: (_) => _finishSeek(),
+          onTapCancel: _abortSeek,
           onHorizontalDragStart: (d) =>
               _onDragStart(d.localPosition.dx, trackWidth),
-          onHorizontalDragUpdate: (d) => _seekTo(d.localPosition.dx, trackWidth),
-          onHorizontalDragEnd: (_) => _onDragEnd(),
-          onHorizontalDragCancel: _onDragEnd,
+          onHorizontalDragUpdate: (d) => _track(d.localPosition.dx, trackWidth),
+          onHorizontalDragEnd: (_) => _finishSeek(),
+          onHorizontalDragCancel: _finishSeek,
           child: SizedBox(
             width: width,
             height: widget.touchHeight,
