@@ -94,6 +94,19 @@ class _PlayPageState extends State<PlayPage> {
   };
 
   late VideoPlayerController _controller;
+
+  /// 播放器换手的代次。首播 / 切集 / 切线路 / 重试，每换一次地址 +1。
+  ///
+  /// 为什么必须有：解析接口动辄几百毫秒到几秒，这段时间用户完全可以再点一集。
+  /// 两套换手的异步步骤会交叉——A 还在 `initialize()`，B 已经在 dispose 同一个
+  /// 控制器，播放器的原生对象和纹理就会在「半初始化」状态被释放。安卓上这
+  /// 表现为**原生崩溃**，栈落在 libflutter.so 的纹理注册表里
+  /// （`pthread_mutex_lock` 拿到已释放对象的锁），Dart 侧连异常都抓不到。
+  ///
+  /// 规则：每个会改播放地址的异步流程开头领一个代次，每个 await 回来后比对
+  /// 一次；代次变了就直接退出，收尾交给更新的那一次。
+  int _playGen = 0;
+
   Timer? _historyTimer;
 
   bool _initialized = false;
@@ -387,7 +400,7 @@ class _PlayPageState extends State<PlayPage> {
     if (ParseService.shouldParse(widget.url, _parseApi)) {
       _attach(widget.url, seekTo: widget.initialTime);
     } else {
-      _initPlayer(seekTo: widget.initialTime);
+      _initPlayer(gen: ++_playGen, seekTo: widget.initialTime);
     }
     _loadDetail();
     _loadSystemLevels();
@@ -413,6 +426,9 @@ class _PlayPageState extends State<PlayPage> {
   void dispose() {
     _pipChannel.setMethodCallHandler(null);
     _windowChannel.setMethodCallHandler(null);
+    // 让所有在途换手（解析 / initialize）立刻作废：它们各自 await 回来时会
+    // 发现代次变了而直接退出，不会再去碰已经销毁的控制器。
+    _playGen++;
     _historyTimer?.cancel();
     _statsTimer?.cancel();
     _hideTimer?.cancel();
@@ -443,7 +459,8 @@ class _PlayPageState extends State<PlayPage> {
   ///
   /// 把「解析 → 建控制器 → initialize」这三步收在一处，首播与切集共用同一条
   /// 路径，免得切集漏了解析、变成「第一集能播、后面几集全黑」。
-  Future<void> _attach(String rawUrl, {double seekTo = 0}) async {
+  Future<void> _attach(String rawUrl, {double seekTo = 0, int? gen}) async {
+    final g = gen ?? ++_playGen;
     var target = rawUrl;
     if (ParseService.shouldParse(rawUrl, _parseApi)) {
       setState(() => _resolving = true);
@@ -453,7 +470,8 @@ class _PlayPageState extends State<PlayPage> {
           rawUrl: rawUrl,
         );
       } catch (e) {
-        if (!mounted) return;
+        // 解析期间如果又被点走了，这次的结果已经没人要，别覆盖界面状态
+        if (!mounted || g != _playGen) return;
         setState(() {
           _resolving = false;
           _hasError = true;
@@ -462,12 +480,15 @@ class _PlayPageState extends State<PlayPage> {
         });
         return;
       }
-      if (!mounted) return;
+      if (!mounted || g != _playGen) return;
       setState(() => _resolving = false);
     }
 
     _playUrl = target;
-    _controller.removeListener(_onControllerUpdate);
+    // 先换引用、再释放旧的：万一此刻又来了新的换手，它拿到的是新实例，
+    // 不会对同一个控制器 dispose 两次（那会把同一张纹理重复注销）。
+    final previous = _controller;
+    previous.removeListener(_onControllerUpdate);
     // 旧播放器马上要被释放：它的缓冲状态和跳转计时都作废，否则换集后
     // 转圈会带着上一集的 buffering 状态留在画面上。
     _endSeekBusy();
@@ -475,14 +496,14 @@ class _PlayPageState extends State<PlayPage> {
     // 旧播放器马上要被释放，先停掉它的尺寸订阅
     unawaited(_sizeSub?.cancel());
     _sizeSub = null;
-    await _controller.dispose();
-    if (!mounted) return;
     _controller = VideoPlayerController.networkUrl(
       Uri.parse(target),
       httpHeaders: _kPlayerHeaders,
     );
     _controller.addListener(_onControllerUpdate);
-    await _initPlayer(seekTo: seekTo);
+    await previous.dispose();
+    if (!mounted || g != _playGen) return;
+    await _initPlayer(gen: g, seekTo: seekTo);
   }
 
   /// 解析失败后的兜底：不管解析接口，把源站给的地址直接交给播放器。
@@ -490,6 +511,7 @@ class _PlayPageState extends State<PlayPage> {
   /// 少数源其实两种地址混着给（点进去才发现这一集本来就是 m3u8），
   /// 有这条出口就不至于被一个配错的解析接口彻底卡死。
   Future<void> _playWithoutParse() async {
+    final g = ++_playGen;
     setState(() {
       _hasError = false;
       _parseFailed = false;
@@ -497,18 +519,19 @@ class _PlayPageState extends State<PlayPage> {
       _lastError = null;
     });
     _playUrl = _currentUrl;
-    _controller.removeListener(_onControllerUpdate);
+    final previous = _controller;
+    previous.removeListener(_onControllerUpdate);
     // 旧播放器马上要被释放，先停掉它的尺寸订阅
     unawaited(_sizeSub?.cancel());
     _sizeSub = null;
-    await _controller.dispose();
-    if (!mounted) return;
     _controller = VideoPlayerController.networkUrl(
       Uri.parse(_currentUrl),
       httpHeaders: _kPlayerHeaders,
     );
     _controller.addListener(_onControllerUpdate);
-    await _initPlayer();
+    await previous.dispose();
+    if (!mounted || g != _playGen) return;
+    await _initPlayer(gen: g);
   }
 
   /// 解析失败后重来一次（接口偶发抽风时不用退出重进）
@@ -522,31 +545,38 @@ class _PlayPageState extends State<PlayPage> {
     await _attach(_currentUrl);
   }
 
-  Future<void> _initPlayer({double seekTo = 0}) async {
+  Future<void> _initPlayer({int? gen, double seekTo = 0}) async {
+    final g = gen ?? ++_playGen;
     // 换集 / 换线路：上一个播放器的真实尺寸作废，等新播放器报上来；
     // 否则新片会先按旧片的比例闪一下
     unawaited(_sizeSub?.cancel());
     _sizeSub = null;
     _liveSize = null;
+    // 固定在本地变量上：initialize 期间 _controller 可能已经被换走，
+    // 后面每一步都必须作用在**自己这一个**控制器上。
+    final ctrl = _controller;
     try {
-      await _controller.initialize();
-      if (!mounted) return;
+      await ctrl.initialize();
+      // 初始化期间被换集 / 退出页面：这个控制器已经不代表当前画面，
+      // 立刻收手（不 setSpeed / 不 play，更不 setState），收尾由新的那次负责。
+      if (!mounted || g != _playGen || !identical(ctrl, _controller)) return;
       // 拿到播放器实例就开始听分辨率变化（片头广告接正片时比例会变）
-      _watchVideoSize(_controller);
+      _watchVideoSize(ctrl);
       // 新控制器的倍速恒为 1.0：换集 / 重试后要重新应用当前选中的倍速
-      if (_speed != 1.0) await _controller.setPlaybackSpeed(_speed);
+      if (_speed != 1.0) await ctrl.setPlaybackSpeed(_speed);
       if (seekTo > 0) {
-        await _controller.seekTo(Duration(seconds: seekTo.floor()));
+        await ctrl.seekTo(Duration(seconds: seekTo.floor()));
       }
-      await _controller.play();
-      if (mounted) setState(() => _initialized = true);
+      await ctrl.play();
+      if (!mounted || g != _playGen || !identical(ctrl, _controller)) return;
+      setState(() => _initialized = true);
       // 换集后视频自身的比例可能变了，全屏中要跟着重新选横竖屏
       if (_fullscreen) await _applyFullscreenOrientation();
     } catch (e) {
-      if (mounted) {
-        _lastError = e.toString();
-        setState(() => _hasError = true);
-      }
+      // 被顶掉的这次初始化失败属正常现象（播放器已按序销毁），不要报到界面上
+      if (!mounted || g != _playGen) return;
+      _lastError = e.toString();
+      setState(() => _hasError = true);
       // 暴露真实报错，便于定位是 403 / mime / codec 哪种（之前被 catch(_) 吞掉）
       debugPrint('[PlayPage] 内置播放器初始化失败: $e');
     }
