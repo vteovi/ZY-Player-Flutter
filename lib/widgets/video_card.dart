@@ -8,6 +8,7 @@ import '../models/video.dart';
 import '../utils/app_colors.dart';
 import '../utils/cover_cache.dart';
 import '../utils/image_cache.dart';
+import '../utils/image_headers.dart';
 import '../utils/poster_ratio.dart';
 
 /// 海报封面：纯图（CachedNetworkImage），支持来源角标与占位/错误态。
@@ -96,6 +97,9 @@ class PosterCover extends StatelessWidget {
     return CachedNetworkImage(
       imageUrl: pic,
       cacheManager: AppImageCache.instance,
+      // 采集站的图床普遍开着防盗链，缺 UA / 源站 Referer 会直接 403（或者干脆
+      // 连不上），表现就是「别的播放器有海报、这里一片空」。详见 [ImageHeaders]。
+      httpHeaders: ImageHeaders.of(pic),
       fit: BoxFit.cover,
       filterQuality: FilterQuality.low,
       // 限制内存解码尺寸：海报原图往往 600×900+，卡片只显示 ~150dp 宽，

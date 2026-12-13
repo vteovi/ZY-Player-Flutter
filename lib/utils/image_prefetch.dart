@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'cover_cache.dart';
 import 'image_cache.dart';
+import 'image_headers.dart';
 import 'poster_ratio.dart';
 
 /// 后台预取封面图，缩短「片单秒出」到「封面也秒出」的距离。
@@ -72,7 +73,12 @@ class ImagePrefetch {
         await Future.wait(
           batch.map((u) async {
             try {
-              final file = await cm.getSingleFile(u);
+              // 请求头必须与卡片侧一致：图床防盗链不认「裸请求」，预取不带头
+              // 只会白跑一趟（还可能把 403 的空结果当成失败反复重试）。
+              final file = await cm.getSingleFile(
+                u,
+                headers: ImageHeaders.of(u),
+              );
               CoverCache.remember(u, file.path);
               // 顺手量一次海报原始比例（只读前 64KB 文件头，不解码、零网络），
               // 供瀑布流按真实比例排卡片；量不到的等下次有文件再补。

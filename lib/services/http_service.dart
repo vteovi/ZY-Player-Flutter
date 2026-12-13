@@ -8,6 +8,7 @@ import 'package:xml/xml.dart' as xml;
 import '../models/site.dart';
 import '../models/video.dart';
 import '../utils/config_url.dart';
+import '../utils/image_headers.dart';
 import '../utils/tvbox_crypto.dart';
 import 'source_import.dart';
 
@@ -168,7 +169,10 @@ class HttpService {
 
   static const Map<String, String> _headers = {
     'User-Agent': _browserUserAgent,
-    'Accept': '*/*',
+    // 与 TVBox / 同行的取数客户端保持一致的 Accept：一大票采集站前面挂着
+    // Cloudflare 之类，`*/*` 有时会被当成爬虫回个空包或网页，而明确接受
+    // JSON 的请求能正常拿到数据。末尾仍保留 `*/*`，不会挡掉 XML 站。
+    'Accept': 'application/json, text/plain, */*',
   };
 
   /// 全 App 复用同一个客户端。
@@ -257,7 +261,11 @@ class HttpService {
           res.body.isNotEmpty) {
         return _decode(res);
       }
-      reason = _httpReason(res.statusCode);
+      // 200 但正文是空的：接口活着却没给内容（限流、WAF 拦截、CDN 回了空包
+      // 都是这个样子）。原来说成「HTTP 200」等于什么也没说。
+      reason = res.statusCode >= 200 && res.statusCode < 300
+          ? '接口返回空内容'
+          : _httpReason(res.statusCode);
       worthRetry = res.statusCode >= 400 && res.statusCode < 500;
     } catch (e) {
       reason = _describeRawError(e.toString());
@@ -271,7 +279,9 @@ class HttpService {
             res.body.isNotEmpty) {
           return _decode(res);
         }
-        reason = _httpReason(res.statusCode);
+        reason = res.statusCode >= 200 && res.statusCode < 300
+            ? '接口返回空内容'
+            : _httpReason(res.statusCode);
       } catch (e) {
         reason = _describeRawError(e.toString());
       }
@@ -488,12 +498,47 @@ class HttpService {
   }
 
   static Map<String, dynamic>? _tryJson(String raw) {
+    var text = raw.trim();
+    // ① BOM：不少采集站（尤其 CDN 回源的 PHP 输出）会在正文前多一个 U+FEFF，
+    //    `jsonDecode` 遇到它直接抛错 —— 整份片单就没了。
+    while (text.startsWith('\uFEFF')) {
+      text = text.substring(1).trimLeft();
+    }
+    final direct = _decodeJsonObject(text);
+    if (direct != null) return direct;
+    // ② 前后夹着别的东西：广告注释、JSONP 外层、`<!-- ... -->`、被网关塞进
+    //    网页里的裸 JSON。整段解不了就截出首个 `{` 到最后一个 `}` 再试。
+    //    ⚠️ 只对**不像网页**的正文做这一步：HTML 页面里常夹着 JS 的 `{…}`，
+    //    误判成接口数据会把「返回的是网页」这种明确结论变成「没返回片单」。
+    if (_looksLikeHtml(text)) return null;
+    final start = text.indexOf('{');
+    final end = text.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      final sliced = _decodeJsonObject(text.substring(start, end + 1));
+      if (sliced != null) return sliced;
+    }
+    // ③ 顶层是数组：`[{...}]` 直接当片单；`{"urls":[...]}` 之类已在 ① 处理
+    return _decodeJsonList(text);
+  }
+
+  static Map<String, dynamic>? _decodeJsonObject(String text) {
     try {
-      final decoded = jsonDecode(raw);
+      final decoded = jsonDecode(text);
       if (decoded is Map) return Map<String, dynamic>.from(decoded);
       if (decoded is List && decoded.isNotEmpty) {
         return <String, dynamic>{'list': decoded};
       }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
+  /// 顶层是数组（或空数组）时包成 `{"list": [...]}`。
+  static Map<String, dynamic>? _decodeJsonList(String text) {
+    try {
+      final decoded = jsonDecode(text);
+      if (decoded is List) return <String, dynamic>{'list': decoded};
     } catch (_) {
       return null;
     }
@@ -518,7 +563,10 @@ class HttpService {
       tid: _s(v['type_id']),
       name: _s(v['vod_name']),
       type: _typeName(v),
-      pic: _s(v['vod_pic']),
+      // 封面字段兜底：部分接口把主图塞在 `vod_pic_thumb`（缩略图）或
+      // `vod_pic_slide`（幻灯图）里，`vod_pic` 是空的。只认 `vod_pic` 的结果
+      // 就是「片名有、海报一片空白」。
+      pic: _firstText(<dynamic>[v['vod_pic'], v['vod_pic_thumb'], v['vod_pic_slide']]),
       lang: _s(v['vod_lang']),
       area: _s(v['vod_area']),
       year: _s(v['vod_year']),
@@ -528,6 +576,15 @@ class HttpService {
       des: _s(v['vod_content']),
       last: _s(v['vod_time']),
     );
+  }
+
+  /// 取第一个非空字段（去空白后判断），用于「主字段为空就退到备选字段」。
+  static String _firstText(List<dynamic> values) {
+    for (final v in values) {
+      final t = _s(v).trim();
+      if (t.isNotEmpty) return t;
+    }
+    return '';
   }
 
   /// 分类名。
@@ -632,11 +689,16 @@ class HttpService {
 
   /// 获取视频源的分类。
   ///
-  /// 先带 `?ac=list` 请求（maccms 的 json 接口只在这里带出分类），
-  /// 拿不到再试裸接口（部分 xml 站在裸地址才输出 `<class>`）。
+  /// 依次试三种请求形状，谁先带出分类 / 片单就用谁：
+  ///  1. `?ac=list`（maccms 的 json 接口只在这里带出分类）；
+  ///  2. `?ac=videolist&pg=1`（与首页取片单**完全同一条**请求）——
+  ///     有一批站的 `ac=list` 只回分类甚至回空包，首页走 videolist 却是好的，
+  ///     少这一步就会把「首页明明能刷出片子」的源判成没有分类；
+  ///  3. 裸接口（部分 xml 站只在裸地址输出 `<class>`）。
   Future<List<VideoClass>> fetchClasses(Site site) async {
     for (final url in <String>[
       _apiUrl(site, {'ac': 'list'}),
+      _apiUrl(site, _listParams(pg: 1)),
       site.api,
     ]) {
       final _Payload payload;
@@ -658,6 +720,8 @@ class HttpService {
       if (fromVideos.isNotEmpty) {
         return _extendClasses(site, fromVideos);
       }
+      // 回的已经是网页了：接口路径整体换掉，换参数只会再白等几个超时
+      if (payload.looksLikeHtml) return <VideoClass>[];
     }
     return <VideoClass>[];
   }
@@ -782,33 +846,34 @@ class HttpService {
 
   /// 检测单个源是否还能用。
   ///
-  /// 判定方式与 App 自身取数据**完全一致**（请求 `?ac=list`），
-  /// 所以"检测通过"和"首页真能加载出来"是同一件事，不是另写一套逻辑猜。
+  /// 判定口径与 App 自身取数据**一致**：先问 `?ac=list`（分类就在这里），
+  /// 空的再用首页那条 `?ac=videolist&pg=1` 复核，最后才试裸接口。
   ///
   /// - 解析出分类 / 片单 → [SiteHealth.ok]
-  /// - 接口能连通但没有片单 → [SiteHealth.warn]
+  /// - 接口能连通但没有片单（或接口自己报错） → [SiteHealth.warn]
   ///   （域名还在、接口已改成网页，是采集站最常见的死法）
   /// - 连接层就失败，或返回内容不是采集接口 → [SiteHealth.fail]
   ///
-  /// ⚠️ **失败会自动重试一次**：批量检测是 8 路并发，采集站对这种突发流量
-  /// 很敏感（限流 / 5xx / 瞬时超时 / CDN 临时回源失败都是常态）。早期只测
-  /// 一次就判 fail，而批量检测结束会把 fail 源自动停用 —— 用户看到的就是
-  /// 「明明能用的源，检测一下就没了，再测一次又好了」。重试只对失败项发生，
-  /// 成功 / 存疑一次就返回，所以整体速度几乎不受影响。
+  /// ⚠️ **失败与存疑都会自动重试一次**：批量检测是 8 路并发，采集站对这种突发
+  /// 流量很敏感（限流 / 5xx / 瞬时超时 / CDN 临时回源失败都是常态）。早先只对
+  /// fail 重试，warn（"接口能连通，但没返回片单"）一次定论 —— 而 warn 恰恰是
+  /// 限流最典型的样子：站点还好好的，只是这一下回了空包。用户看到的就是
+  /// 「偶尔冒出一个『没返回片单』，退出再点一次又好了」。
   Future<SiteCheckResult> checkSite(Site site, {bool retry = true}) async {
     if (site.api.trim().isEmpty) {
       return const SiteCheckResult(SiteHealth.fail, '接口地址为空', 0);
     }
     final sw = Stopwatch()..start();
     var result = await _checkSiteOnce(site, _checkTimeout);
-    if (retry && result.health == SiteHealth.fail) {
+    if (retry && result.health != SiteHealth.ok) {
       // 错峰重试：一批失败请求同时回重试会再次撞上限流，散开 300~700ms。
       // 第二次给更长的超时，慢站 / 冷启动的 CDN 才有机会回包。
       await Future<void>.delayed(
         Duration(milliseconds: 300 + math.Random().nextInt(400)),
       );
       final second = await _checkSiteOnce(site, const Duration(seconds: 9));
-      if (second.health != SiteHealth.fail) result = second;
+      // 只接受「更好」的结论：第二次也失败，不能把第一次的 warn 降级成 fail
+      if (second.health.index < result.health.index) result = second;
     }
     sw.stop();
     // 耗时按用户实际等待计入（含重试），显示出来才是真实体感
@@ -833,18 +898,27 @@ class HttpService {
     if (classes.isEmpty) classes = _classesFromXml(payload.xmlDoc);
     var videos = _videosFrom(payload, site);
 
-    // 部分 xml 站只在裸地址输出 <class>，与 fetchClasses 的回退保持一致。
-    // 但如果带 `ac=list` 就已经返回网页，说明接口路径整体换了 —— 换裸地址
-    // 只会再白等一个超时，直接判 fail（采集站最常见的死法就是主页还在、
-    // 接口改成了网站页）。
-    if (classes.isEmpty && videos.isEmpty && !payload.looksLikeHtml) {
-      try {
-        final bare = await _load(api, timeout: timeout);
-        classes = _classesFromJson(bare.json);
-        if (classes.isEmpty) classes = _classesFromXml(bare.xmlDoc);
-        videos = _videosFrom(bare, site);
-      } catch (_) {
-        // 裸地址失败不影响已有结论
+    // 带 `ac=list` 已经是网页 / 已经明确报错时，换参数只是再白等一个超时 ——
+    // 这两种情况直接给结论（采集站最常见的死法就是主页还在、接口改成了网站页）。
+    final fatal = payload.looksLikeHtml || _jsonErrorText(payload.json) != null;
+
+    if (classes.isEmpty && videos.isEmpty && !fatal) {
+      // 回包里「连通但空」—— 先按**首页真实取数**的形状复核一次。有些站
+      // `ac=list` 只回空包、`ac=videolist` 才有片单，只测前者等于冤枉它。
+      for (final probe in <String>[
+        _apiUrl(site, _listParams(pg: 1)),
+        api,
+      ]) {
+        try {
+          final second = await _load(probe, timeout: timeout);
+          classes = _classesFromJson(second.json);
+          if (classes.isEmpty) classes = _classesFromXml(second.xmlDoc);
+          videos = _videosFrom(second, site);
+          if (classes.isNotEmpty || videos.isNotEmpty) break;
+          if (second.looksLikeHtml) break;
+        } catch (_) {
+          // 这个形状不行就换下一个，不影响已有结论
+        }
       }
     }
 
@@ -854,6 +928,13 @@ class HttpService {
     if (videos.isNotEmpty) {
       return SiteCheckResult(SiteHealth.ok, '可用 · ${videos.length} 条资源', 0);
     }
+    // 接口自己报了错（code≠1）：把它的原话显示出来，别再笼统地说「没返回片单」。
+    // 这类源多半是限流 / 参数不对，属于「等一下还能用」，所以判 warn 而不是 fail
+    //（fail 会被批量检测自动停用）。
+    final apiError = _jsonErrorText(payload.json);
+    if (apiError != null) {
+      return SiteCheckResult(SiteHealth.warn, apiError, 0);
+    }
     if (payload.json != null || payload.xmlDoc != null) {
       return SiteCheckResult(SiteHealth.warn, '接口能连通，但没返回片单', 0);
     }
@@ -861,6 +942,22 @@ class HttpService {
       return const SiteCheckResult(SiteHealth.fail, '返回的是网页，接口已变更', 0);
     }
     return const SiteCheckResult(SiteHealth.fail, '返回内容不是采集接口', 0);
+  }
+
+  /// 采集接口自带的错误码：`{"code":0,"msg":"请求过于频繁"}` 之类。
+  ///
+  /// 返回一句能直接展示的中文结论；`code` 正常（1 / 200）或没有这个字段时返回
+  /// null —— 交给调用方按「正常回包」继续解析。
+  static String? _jsonErrorText(Map<String, dynamic>? json) {
+    if (json == null) return null;
+    final raw = json['code'];
+    if (raw == null) return null;
+    final code = raw.toString().trim();
+    if (code.isEmpty || code == '1' || code == '200') return null;
+    final msg = _s(json['msg']).trim();
+    // 部分站把 msg 当广告语塞满整串，过长就截一段
+    final short = msg.length > 40 ? '${msg.substring(0, 40)}…' : msg;
+    return short.isEmpty ? '接口返回异常（code=$code）' : '接口返回：$short';
   }
 
   /// 获取视频列表
@@ -875,9 +972,11 @@ class HttpService {
     bool strict = false,
   }) async {
     final url = _apiUrl(site, _listParams(tid: tid, pg: pg));
-    if (strict) return _videosFrom(await _load(url), site);
+    if (strict) {
+      return await _fillMissingPics(site, _videosFrom(await _load(url), site));
+    }
     try {
-      return _videosFrom(await _load(url), site);
+      return await _fillMissingPics(site, _videosFrom(await _load(url), site));
     } catch (_) {
       return <Video>[];
     }
@@ -894,11 +993,65 @@ class HttpService {
         ? fromJson
         : _videosFromXml(payload.xmlDoc);
     if (list.isEmpty) return list;
-    return list
+    final out = list
         .map(
           (v) => v.pic.isEmpty ? v : v.copyWith(pic: _absolutePic(v.pic, site)),
         )
         .toList();
+    // 登记「这张海报来自哪个源站」，图片请求时据此带上 Referer 绕过防盗链。
+    // 只在这一层登记：所有片单入口（首页 / 搜索 / 详情 / 补图）都从这里过。
+    ImageHeaders.rememberAll(out.map((v) => v.pic), site.api.trim());
+    return out;
+  }
+
+  /// 整页都没封面时，用 `ac=detail&ids=` 批量把海报补回来。
+  ///
+  /// 有一类接口的列表只吐文字字段（`vod_name` / `vod_remarks`…），`vod_pic` 一律
+  /// 空 —— 首页于是「片名全有、海报全空」。这类站在详情接口里其实是有图的，
+  /// 所以补一次批量详情，按 id 回填。
+  ///
+  /// 触发条件刻意收得很窄（**整页**都空才补），一页里只要有一张图就不发这个
+  /// 请求：正常源不会被多打一次接口，也就不会拖慢首页。
+  static Future<List<Video>> _fillMissingPics(
+    Site site,
+    List<Video> list,
+  ) async {
+    if (list.isEmpty) return list;
+    if (list.any((v) => v.pic.trim().isNotEmpty)) return list;
+    final ids = list
+        .map((v) => v.id.trim())
+        .where((id) => id.isNotEmpty)
+        .take(30)
+        .toList();
+    if (ids.isEmpty) return list;
+    // 先试标准详情参数，再试老式 videolist：少数站只认后者
+    for (final params in <Map<String, String>>[
+      {'ac': 'detail', 'ids': ids.join(',')},
+      {'ac': 'videolist', 'ids': ids.join(',')},
+    ]) {
+      try {
+        final detailed = _videosFrom(
+          await instance._load(
+            _apiUrl(site, params),
+            timeout: _detailTimeout,
+          ),
+          site,
+        );
+        final pics = <String, String>{};
+        for (final v in detailed) {
+          if (v.pic.trim().isNotEmpty) pics[v.id] = v.pic;
+        }
+        if (pics.isEmpty) continue;
+        return list
+            .map(
+              (v) => pics.containsKey(v.id) ? v.copyWith(pic: pics[v.id]) : v,
+            )
+            .toList();
+      } catch (_) {
+        // 这个参数不对就换下一个；都不行就保持原样（没图总比没片单好）
+      }
+    }
+    return list;
   }
 
   /// 图片地址补全：已经是 http(s) 的原样返回，其余按站点域名拼出绝对地址。
@@ -930,6 +1083,9 @@ class HttpService {
           caseSensitive: false,
         ).hasMatch(firstSeg);
     if (looksLikeHost) return 'http://$p';
+    // 纯相对路径（`upload/vod/20261213-1/x.jpg`）：按源站域名补全。
+    // 以前原样返回，图片组件拿到的是非法地址，表现就是「这个源没海报」。
+    if (origin.isNotEmpty) return '$origin/$p';
     return p;
   }
 
@@ -1027,16 +1183,16 @@ class HttpService {
       // 回包里没有采集数据的形状（网页 / 空正文）→ 这个站不认 videolist，
       // 退回老参数再试一次
       if (!_looksLikeCollection(payload)) {
-        return _searchResultFrom(
+        return await _searchResultFrom(
           await _load(_apiUrl(site, legacy)),
           site,
           page,
         );
       }
-      return _searchResultFrom(payload, site, page);
+      return await _searchResultFrom(payload, site, page);
     } catch (_) {
       try {
-        return _searchResultFrom(
+        return await _searchResultFrom(
           await _load(_apiUrl(site, legacy)),
           site,
           page,
@@ -1047,16 +1203,17 @@ class HttpService {
     }
   }
 
-  static SearchPageResult _searchResultFrom(
+  static Future<SearchPageResult> _searchResultFrom(
     _Payload payload,
     Site site,
     int page,
-  ) {
+  ) async {
     final info = payload.json != null
         ? _pageFromJson(payload.json!)
         : _pageFromXml(payload.xmlDoc);
+    final videos = await _fillMissingPics(site, _videosFrom(payload, site));
     return SearchPageResult(
-      videos: _videosFrom(payload, site),
+      videos: videos,
       page: page,
       pageSize: info.pagesize > 0 ? info.pagesize : 20,
       // ok = false 表示没拿到分页信息（回了网页 / 空包），按「未知」处理，

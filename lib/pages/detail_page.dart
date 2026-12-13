@@ -13,6 +13,7 @@ import '../services/http_service.dart';
 import '../services/system_control.dart';
 import '../utils/app_colors.dart';
 import '../utils/image_cache.dart';
+import '../utils/image_headers.dart';
 import '../utils/poster_ratio.dart';
 import '../utils/toast.dart';
 import '../widgets/common_widgets.dart';
@@ -85,8 +86,11 @@ class _DetailPageState extends State<DetailPage> {
   void _probePosterRatio(String pic) {
     if (pic.isEmpty || PosterRatio.of(pic) != null) return;
     if (!PosterRatio.beginProbe(pic)) return;
-    final stream = CachedNetworkImageProvider(pic, cacheManager: AppImageCache.instance)
-        .resolve(ImageConfiguration.empty);
+    final stream = CachedNetworkImageProvider(
+      pic,
+      cacheManager: AppImageCache.instance,
+      headers: ImageHeaders.of(pic),
+    ).resolve(ImageConfiguration.empty);
     late final ImageStreamListener listener;
     var done = false;
     void finish() {
@@ -541,6 +545,7 @@ class _DetailPageState extends State<DetailPage> {
           image: CachedNetworkImageProvider(
             _detail!.pic,
             cacheManager: AppImageCache.instance,
+            headers: ImageHeaders.of(_detail!.pic),
           ),
           fit: BoxFit.cover,
           width: double.infinity,
@@ -665,6 +670,7 @@ class _DetailPageState extends State<DetailPage> {
           : CachedNetworkImage(
               imageUrl: detail.pic,
               cacheManager: AppImageCache.instance,
+              httpHeaders: ImageHeaders.of(detail.pic),
               width: box.width,
               height: box.height,
               // 框的比例就是图片比例，cover 与 contain 结果一样；用 contain
